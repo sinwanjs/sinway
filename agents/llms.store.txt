@@ -1,0 +1,131 @@
+# sinway — store
+
+> Source: src/store.ts · Import: sinway · Types: dist/store.d.ts
+
+## Purpose
+
+`createStore` makes a store: a read-only proxy whose properties are read like plain objects but track per property (fine-grained), a setter for writes (paths, updaters, merges), and a handle for middlewares (`persist`, `temporal`, your own). Use it for nested app state (a cart, a document, a list of rows) where a plain `signal` would have to be replaced as a whole.
+
+## API
+
+### `createStore<T extends object>(initial?, options?, ...middlewares): StoreTuple<T, Ext>`
+
+Overloads: `createStore(initial, ...middlewares)` and `createStore(initial, { name }, ...middlewares)`. `initial` defaults to `{}`; it can be another store (its raw object is shared). The initial object is used as is, not copied: the store owns it from now on. `T` is inferred from `initial`, and each middleware's options are typed with it (`persist({ partialize: (state) => … })` gets the state type).
+
+Returns:
+- `state` (`Store<T>`): the read-only proxy. Reading `state.a.b` inside an effect, `computed` or JSX subscribes to `a` and `b` only. Assigning or deleting throws `Store is read-only. Use setStore() or createMutable().`
+- `setState` (`SetStoreFunction<T>`): every write goes through it (see below). Each call is one batch: the effects that read what changed run once, synchronously, before the call returns. Wrap several calls in `batch()` to run them once for all.
+- `api` (`StoreApi<T> & Ext`): `{ store, setStore, getState, name }` after the middlewares ran (`api.setStore` is the same function as `setState`), plus the fields the middlewares add, typed: `api.persist`, `api.temporal` (for the first six middlewares; later ones run but add no type).
+
+### `SetStoreFunction<T>` — the setter's forms
+
+| Call | Effect |
+| --- | --- |
+| `setState("count", 1)` | Set a path (1 to 4 typed keys; more keys are untyped). Missing parents are created as `{}`. |
+| `setState("todos", 0, "done", true)` | Array indexes are keys. `setState("todos", state.todos.length, item)` appends in place. |
+| `setState("count", (n) => n + 1)` | Updater at a path: receives the current raw value, returns the new one. |
+| `setState("todos", reconcile(next))` | A modifier at a path (llms.modifiers.txt). |
+| `setState({ a: 1 })` | Merge an object **deeply**: nested objects are merged, arrays are matched by `id` (`reconcile` with `merge: true`); keys not in the argument stay. |
+| `setState((prev) => ({ ... }))` | Top-level updater: receives the raw state, its result's keys are assigned one by one (shallow; keys it omits stay). On an array store it must return an array (which replaces the contents). Returning the wrong shape throws `setStore updater must return an object.` / `… of an array store must return an array.` |
+| `setState(produce((draft) => { … }))` | Mutation-style update, merged into the current objects (deleted keys go, unchanged objects stay): llms.modifiers.txt. |
+
+Anything else (`setState(1)`) throws `setStore argument must be an object or a function modifier.`
+
+### Types
+
+- `Store<T>` = `DeepReadonly<T>`: readonly at every level (`ReadonlyArray`, `ReadonlyMap`, `ReadonlySet`; functions untouched).
+- `DeepReadonly<T>`: the recursive readonly type.
+- `CreateStoreOptions`: `{ name?: string }` (only stored on `api.name`).
+- `StoreTuple<T, Ext = {}>`: `[Store<T>, SetStoreFunction<T>, StoreApi<T> & Ext]`, what `createStore` returns (`Ext`: the fields the middlewares add).
+- `StoreApi`, `StoreMiddleware`, and the helpers `applyMiddlewares`, `interceptSetStore`, `afterSetStore`, `interceptGetState`, `afterGetState` are re-exported from llms.middleware.txt.
+
+## How it works
+
+- `state` is a proxy over the raw object (llms._internal.txt). Each property read creates (once) a signal for that property; objects are returned as proxies from a per-object cache, so the same object always gives the same proxy (`state.todos[0] === state.todos[0]`, also after the array was replaced). Reading a missing key also tracks it; `Object.keys`, `in` and `for…in` track the object's key list.
+- A write changes the raw objects and updates the signals of exactly the objects it changed (a path updates the nodes along it; `reconcile`, `produce` and merges report the objects they touched; a plain updater function has its old and new values re-checked), in one `batch`.
+- Middlewares run once, left to right, after the store exists; each may replace `api.setStore`. The returned `setState` is `api.setStore` after them, so the last middleware sees every write first.
+- With bun-plugin-sinwan / vite-plugin-sinwan (sinwan-compiler 1.5.1+), `{state.count}` in JSX is wrapped in a getter for a store created by `createStore`/`persistStore` in the component, at module level, or imported, and so are `api.store.x` and item reads in render callbacks over a store list (`<For each={state.todos}>{(t) => t.title}</For>`).
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { createStore, unwrap } from "sinway";
+import { batch, effect } from "sinwan/reactivity";
+
+type Todo = { id: number; title: string; done: boolean };
+const [state, setState] = createStore({ filter: "all", todos: [] as Todo[] });
+
+const seen: string[] = [];
+effect(() => {
+  seen.push(state.todos.map((t) => `${t.title}${t.done ? "✓" : ""}`).join(","));
+});
+
+setState("todos", state.todos.length, { id: 1, title: "milk", done: false }); // append in place
+console.log(seen); // [ "", "milk" ]
+batch(() => {
+  setState("todos", state.todos.length, { id: 2, title: "eggs", done: false });
+  setState("todos", 0, "done", true); // one field of one row
+});
+console.log(seen); // [ "", "milk", "milk✓,eggs" ]
+
+setState({ filter: "done" }); // merge: todos untouched
+setState("todos", (list) => list.filter((t) => !t.done));
+console.log(JSON.stringify(unwrap(state))); // {"filter":"done","todos":[{"id":2,"title":"eggs","done":false}]}
+
+try {
+  (state as { filter: string }).filter = "x";
+} catch (error) {
+  console.log((error as Error).message); // Store is read-only. Use setStore() or createMutable().
+}
+```
+
+```tsx
+// browser (happy-dom), compiled by sinwan-compiler
+import { createStore } from "sinway";
+import { For } from "sinwan/control-flow";
+import { mount } from "sinwan/renderer";
+import { nextTick } from "sinwan/reactivity";
+
+type Todo = { id: number; title: string; done: boolean };
+const [state, setState] = createStore({ todos: [{ id: 1, title: "milk", done: false }] as Todo[] });
+
+export function App() {
+  // `todo` is an item of a store list: `todo.title` and `todo.done` are reactive reads,
+  // so editing one field updates one node and appending mounts one row.
+  return (
+    <>
+      <p>{state.todos.length} items</p>
+      <ul><For each={state.todos}>{(todo) => <li class={todo.done ? "done" : ""}>{todo.title}</li>}</For></ul>
+    </>
+  );
+}
+
+const root = document.createElement("div");
+mount(App, root);
+setState("todos", 0, "done", true);
+setState("todos", state.todos.length, { id: 2, title: "eggs", done: false });
+await nextTick();
+console.log(root.innerHTML.replace(/<!--[^>]*-->/g, "")); // <p>2 items</p><ul><li class="done">milk</li><li>eggs</li></ul>
+```
+
+## Pitfalls
+
+- **Destructuring or copying is a snapshot**: `const { count } = state` or `const todos = state.todos.slice()` in a component body never updates. Read `state.count` where it is used. A destructured item parameter (`{({ title }) => …}`) is a copy too: take the item (`(t) => t.title`).
+- **Items of a store list passed through props are plain in callbacks**: the compiler only knows a list is a store when it reads the store itself. For `<For each={props.todos}>`, render a `cc` (or exported) row component: `<Row todo={t} />` reading `props.todo.title`.
+- **Only plain objects and arrays are store nodes**: class instances, `Date`, `Map`, `Set`, `URL`, `File`, typed arrays are stored as is and are not reactive inside (replace them to notify). Frozen objects are read as is.
+- **The deep merge is not Solid's**: `setState({ user: { name } })` keeps `user`'s other fields; to replace a branch use a path (`setState("user", next)`) or `reconcile`.
+- **`setState("a", undefined)` keeps the key** with the value `undefined`; to delete it, use `produce((d) => { delete d.a; })` or `reconcile`.
+- **An explicit type argument loses the middleware fields**: `createStore<Prefs>(init, persist(…))` types `api` as `StoreApi<Prefs>` (TypeScript does not infer the other type parameters once one is given). Type the initial value instead: `const init: Prefs = …; createStore(init, persist(…))`.
+- **`api.getState()` and `unwrap(state)` return the live raw object**: changing it does not notify; copy it before keeping it.
+- **Module-level stores are shared by every server request**: create per-request stores in the component (or provide them through context) when rendering on the server.
+- Before 1.1.0: replacing an array gave its items new proxies (every `<For>` row remounted), a path write after a replacement could leave stale values, class instances and frozen objects threw when read, `Object.keys`/`in` were not tracked, top-level `produce` lost deletions, and `api.persist`/`api.temporal` were untyped.
+
+## Related
+
+- llms.modifiers.txt — `produce`, `reconcile`
+- llms.mutable.txt — `createMutable`: a store you assign to directly
+- llms.middleware.txt — `StoreApi`, writing middlewares
+- llms.persist.txt, llms.temporal.txt — the bundled middlewares
+- llms._internal.txt — the proxy and the signal sync
+- node_modules/sinwan-compiler/agents/llms.reactive-wrap.txt — which store reads the compiler makes reactive

@@ -20,6 +20,7 @@ export {
   type StoreApi,
   type StoreMiddleware,
   type CreateStoreOptions,
+  type StoreTuple,
 } from "./store.ts";
 export { produce, reconcile } from "./modifiers.ts";
 export { unwrap } from "./unwrap.ts";

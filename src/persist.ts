@@ -7,7 +7,6 @@
 
 import {
   createStore,
-  interceptSetStore,
   type SetStoreFunction,
   type Store,
   type StoreApi,
@@ -28,13 +27,15 @@ export type StorageValue<S> = {
   version?: number;
 };
 
-/** Typed persist backend (usually from {@link createJSONStorage}). */
+/**
+ * Typed persist backend (usually from {@link createJSONStorage}). Members are
+ * methods so a storage for one shape (`createJSONStorage()` infers `never`
+ * when nothing names the shape) fits any `persist` call.
+ */
 export interface PersistStorage<S> {
-  getItem: (
-    name: string,
-  ) => StorageValue<S> | null | Promise<StorageValue<S> | null>;
-  setItem: (name: string, value: StorageValue<S>) => unknown;
-  removeItem: (name: string) => unknown;
+  getItem(name: string): StorageValue<S> | null | Promise<StorageValue<S> | null>;
+  setItem(name: string, value: StorageValue<S>): unknown;
+  removeItem(name: string): unknown;
 }
 
 export type JsonStorageOptions = {
@@ -47,7 +48,7 @@ export type JsonStorageOptions = {
  * The getter runs once on first use so SSR module eval does not touch
  * `localStorage` before it exists.
  */
-export function createJSONStorage<S>(
+export function createJSONStorage<S = never>(
   getStorage: () => StateStorage,
   options?: JsonStorageOptions,
 ): PersistStorage<S> | undefined {
@@ -157,8 +158,21 @@ export type PersistStoreApi<T extends object> = StoreApi<T> & {
   persist: PersistApi<T>;
 };
 
+function isPromiseLike<V>(value: V | PromiseLike<V>): value is PromiseLike<V> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 /**
  * Zustand-style persist middleware for {@link createStore}.
+ *
+ * Loads the stored state when the store is created: at once from a
+ * synchronous storage (`localStorage`), in a later microtask from an async
+ * one. Writes made while an async load runs are applied again on top of the
+ * loaded state.
  *
  * @example
  * ```ts
@@ -174,7 +188,7 @@ export function persist<
   PersistedState extends object = T,
 >(
   baseOptions: PersistOptions<T, PersistedState>,
-): StoreMiddleware<T> {
+): StoreMiddleware<T, { persist: PersistApi<T> }> {
   return (api) => {
     let options: PersistOptions<T, PersistedState> = {
       version: 0,
@@ -193,31 +207,53 @@ export function persist<
 
     let hasHydrated = false;
     let hydrationVersion = 0;
+    /** Writes made while an async load runs; replayed on the loaded state (`null`: no load running). */
+    let pendingWrites: unknown[][] | null = null;
+    let warned = false;
     const hydrationListeners = new Set<(state: T) => void>();
     const finishHydrationListeners = new Set<(state: T) => void>();
     let storage = options.storage;
 
     const getCurrent = (): T => api.getState();
-    const baseSetStore = api.setStore;
+    /** The setter persist wraps (middlewares applied after persist are outside it). */
+    const inner = api.setStore;
+    const callInner = (args: readonly unknown[]): void => {
+      Reflect.apply(inner, undefined, args);
+    };
 
-    const setItem = (): unknown => {
+    const save = (): void => {
+      if (!storage) {
+        // On the server there is no storage by design: stay quiet.
+        if (!warned && typeof window !== "undefined") {
+          warned = true;
+          console.warn(
+            `[sinway persist] Unable to update item '${options.name}', storage is unavailable (warned once).`,
+          );
+        }
+        return;
+      }
       const state = options.partialize!(snapshotState(api.store));
-      return storage!.setItem(options.name, {
+      const written = storage.setItem(options.name, {
         state,
         version: options.version,
       });
+      if (isPromiseLike(written)) {
+        written.then(undefined, (error: unknown) => {
+          console.error(`[sinway persist] Could not save '${options.name}':`, error);
+        });
+      }
     };
 
-    interceptSetStore(api, (next) => {
-      next();
-      if (!storage) {
-        console.warn(
-          `[sinwan persist] Unable to update item '${options.name}', storage is unavailable.`,
-        );
+    const setWithSave = (...args: unknown[]): void => {
+      callInner(args);
+      if (pendingWrites) {
+        // An async load is running: keep the write to replay it on the loaded state.
+        pendingWrites.push(args);
         return;
       }
-      void setItem();
-    });
+      save();
+    };
+    api.setStore = setWithSave as SetStoreFunction<T>;
 
     const hydrate = (): Promise<void> | void => {
       if (!storage) {
@@ -227,63 +263,77 @@ export function persist<
       }
 
       const currentVersion = ++hydrationVersion;
+      const stale = (): boolean => currentVersion !== hydrationVersion;
       hasHydrated = false;
       hydrationListeners.forEach((cb) => cb(getCurrent()));
 
       const postRehydrationCallback =
         options.onRehydrateStorage?.(getCurrent()) ?? undefined;
 
-      return (async () => {
-        try {
-          const deserialized = await storage!.getItem(options.name);
-          if (currentVersion !== hydrationVersion) return;
+      const done = (): void => {
+        hasHydrated = true;
+        finishHydrationListeners.forEach((cb) => cb(getCurrent()));
+      };
 
-          let migrated = false;
-          let migratedState: PersistedState | undefined;
+      const fail = (error: unknown): void => {
+        if (stale()) return;
+        const writes = pendingWrites ?? [];
+        pendingWrites = null;
+        if (writes.length > 0) save();
+        postRehydrationCallback?.(undefined, error);
+        done();
+      };
 
-          if (deserialized) {
-            if (
-              typeof deserialized.version === "number" &&
-              deserialized.version !== options.version
-            ) {
-              if (options.migrate) {
-                migratedState = await options.migrate(
-                  deserialized.state,
-                  deserialized.version,
-                );
-                migrated = true;
-              } else {
-                console.error(
-                  `[sinwan persist] State for '${options.name}' could not be migrated (no migrate).`,
-                );
-              }
-            } else {
-              migratedState = deserialized.state;
-            }
-          }
-
-          if (currentVersion !== hydrationVersion) return;
-
-          if (migratedState !== undefined) {
-            const merged = options.merge!(migratedState, getCurrent());
-            (baseSetStore as (v: Partial<T>) => void)(merged);
-            if (migrated) {
-              setItem();
-            }
-          }
-
-          if (currentVersion !== hydrationVersion) return;
-
-          postRehydrationCallback?.(getCurrent(), undefined);
-          hasHydrated = true;
-          finishHydrationListeners.forEach((cb) => cb(getCurrent()));
-        } catch (e: unknown) {
-          if (currentVersion !== hydrationVersion) return;
-          postRehydrationCallback?.(undefined, e);
-          hasHydrated = true;
-          finishHydrationListeners.forEach((cb) => cb(getCurrent()));
+      const finish = (state: PersistedState | undefined, migrated: boolean): void => {
+        if (stale()) return;
+        const writes = pendingWrites ?? [];
+        pendingWrites = null;
+        if (state !== undefined) {
+          callInner([options.merge!(state, getCurrent())]);
+          // Writes made during the load win over the stored values.
+          for (const args of writes) callInner(args);
         }
-      })();
+        if (migrated || writes.length > 0) save();
+        postRehydrationCallback?.(getCurrent(), undefined);
+        done();
+      };
+
+      const apply = (
+        deserialized: StorageValue<PersistedState> | null,
+      ): Promise<void> | void => {
+        if (stale()) return;
+        if (!deserialized) return finish(undefined, false);
+        if (
+          typeof deserialized.version !== "number" ||
+          deserialized.version === options.version
+        ) {
+          return finish(deserialized.state, false);
+        }
+        if (!options.migrate) {
+          console.error(
+            `[sinway persist] State for '${options.name}' could not be migrated (no migrate).`,
+          );
+          return finish(undefined, false);
+        }
+        const migrated = options.migrate(deserialized.state, deserialized.version);
+        if (isPromiseLike(migrated)) {
+          pendingWrites ??= [];
+          return Promise.resolve(migrated).then((state) => finish(state, true), fail);
+        }
+        return finish(migrated, true);
+      };
+
+      try {
+        const read = storage.getItem(options.name);
+        if (isPromiseLike(read)) {
+          // Writes queued for a load this one replaces are carried over.
+          pendingWrites ??= [];
+          return Promise.resolve(read).then(apply).then(undefined, fail);
+        }
+        return apply(read);
+      } catch (error: unknown) {
+        fail(error);
+      }
     };
 
     const persistApi: PersistApi<T> = {
@@ -293,13 +343,12 @@ export function persist<
           PersistedState
         >;
         if (newOptions.storage !== undefined) {
-          storage = newOptions.storage as unknown as
-            | PersistStorage<PersistedState>
-            | undefined;
+          storage = options.storage;
         }
       },
       clearStorage: () => {
         ++hydrationVersion;
+        pendingWrites = null;
         storage?.removeItem(options.name);
       },
       getOptions: () => options as PersistOptions<T, unknown>,
@@ -346,9 +395,6 @@ export function persistStore<
   initial: T,
   baseOptions: PersistOptions<T, PersistedState>,
 ): [Store<T>, SetStoreFunction<T>, PersistApi<T>] {
-  const [store, setStore, api] = createStore(
-    initial,
-    persist(baseOptions),
-  );
-  return [store, setStore, (api as PersistStoreApi<T>).persist];
+  const [store, setStore, api] = createStore(initial, persist(baseOptions));
+  return [store, setStore, api.persist];
 }

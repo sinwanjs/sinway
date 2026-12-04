@@ -1,0 +1,46 @@
+# sinway — index
+
+> Source: src/index.ts · Import: sinway · Types: dist/index.d.ts
+
+## Purpose
+
+The package entry: every public export of `sinway`, and the doc that describes it.
+
+## API
+
+| Export | Doc |
+| --- | --- |
+| `createStore`, types `Store`, `SetStoreFunction`, `DeepReadonly`, `CreateStoreOptions`, `StoreTuple` | llms.store.txt |
+| `createMutable`, `modifyMutable` | llms.mutable.txt |
+| `produce`, `reconcile` | llms.modifiers.txt |
+| `unwrap` | llms.unwrap.txt |
+| `applyMiddlewares`, `interceptSetStore`, `afterSetStore`, `interceptGetState`, `afterGetState`, types `StoreApi`, `StoreMiddleware` | llms.middleware.txt |
+| `persist`, `persistStore`, `createJSONStorage`, types `StateStorage`, `StorageValue`, `PersistStorage`, `JsonStorageOptions`, `PersistOptions`, `PersistApi`, `PersistStoreApi` | llms.persist.txt |
+| `temporal`, types `TemporalOptions`, `TemporalApi`, `TemporalStoreApi`, `HistoryEntry`, `OtOpEvent` | llms.temporal.txt |
+| `diff`, `applyPatches`, types `Patch`, `PatchPath`, `PatchPair` | llms.patch.txt |
+| `diffJson0`, `applyJson0`, `invertJson0`, `transformJson0`, `composeJson0`, `getJson0Type`, types `Json0Op`, `Json0Component`, `Json0Type`, `OtSide` | llms.ot.txt |
+
+Internal (not exported): the proxy machinery (llms._internal.txt), `isReconcileModifier`, `isProduceModifier`, `isStoreModifier`, `cloneJson0Op`, `transformStackBy`.
+
+## How it works
+
+One ESM entry (`dist/index.js`) that keeps `sinwan/reactivity` and `ot-json0` as imports: stores use the app's Sinwan runtime (peer `sinwan >=2.0.0 <3.0.0`), so their signals work with Sinwan's effects, `computed` and JSX. There is no `sinwan/store` since Sinwan 2.0.
+
+## Examples
+
+```ts
+// any environment (Bun)
+import * as sinway from "sinway";
+
+console.log(Object.keys(sinway).sort().join(" "));
+// afterGetState afterSetStore applyJson0 applyMiddlewares applyPatches composeJson0 createJSONStorage createMutable createStore diff diffJson0 getJson0Type interceptGetState interceptSetStore invertJson0 modifyMutable persist persistStore produce reconcile temporal transformJson0 unwrap
+```
+
+## Pitfalls
+
+- Install one copy of `sinwan`: a second copy (a nested `node_modules/sinwan` under sinway) gives stores signals that the app's effects do not see.
+- Store reads in JSX are made reactive by sinwan-compiler (through bun-plugin-sinwan or vite-plugin-sinwan); without the compiler, wrap reads in getters yourself.
+
+## Related
+
+- llms.txt — the rules and the index of every doc

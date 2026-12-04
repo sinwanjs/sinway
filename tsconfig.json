@@ -22,6 +22,6 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
   },
-  "include": ["src/**/*", "__tests__/**/*", "build.ts"],
+  "include": ["src/**/*", "__tests__/**/*", "scripts/**/*", "build.ts"],
   "exclude": ["dist", "node_modules"]
 }

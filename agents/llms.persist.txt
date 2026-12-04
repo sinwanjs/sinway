@@ -1,0 +1,94 @@
+# sinway — persist
+
+> Source: src/persist.ts · Import: sinway · Types: dist/persist.d.ts
+
+## Purpose
+
+Saves a `createStore` store to storage after every write and loads it back when the store is created (Zustand's `persist`, same options). Default storage: `localStorage` as JSON. Use it for preferences, drafts, carts; not for data the server owns.
+
+## API
+
+### `persist<T, PersistedState = T>(options: PersistOptions<T, PersistedState>): StoreMiddleware<T>`
+
+Pass it to `createStore(initial, persist({ name: "cart" }))`. It adds `api.persist` (`PersistApi<T>`, typed on the handle). `T` comes from the store, so `partialize`, `merge` and `onRehydrateStorage` receive the state type and `createJSONStorage(…)` needs no type argument.
+
+`PersistOptions`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `name` | (required) | Storage key. |
+| `storage` | `createJSONStorage(() => localStorage)` when `localStorage` exists, else none | A `PersistStorage` (usually from `createJSONStorage`). |
+| `partialize` | whole state | `(state) => slice` to save. |
+| `version` | `0` | Saved with the state; a stored payload with another number goes through `migrate`. |
+| `migrate` | — | `(persisted, version) => state` (may be async). Without it a version mismatch logs an error and keeps the initial state. |
+| `merge` | `{ ...current, ...persisted }` | How the loaded slice combines with the current state. |
+| `onRehydrateStorage` | — | `(state) => (state?, error?) => void`: called before loading; its returned function after (with the error on failure). |
+| `skipHydration` | `false` | Do not load at creation; call `api.persist.rehydrate()` (after hydrating a server render, for example). |
+
+`PersistApi<T>`: `rehydrate()` (returns a promise), `hasHydrated()`, `onHydrate(fn)` / `onFinishHydration(fn)` (return an unsubscribe function), `clearStorage()` (removes the key and cancels a load in progress; the state stays), `getOptions()`, `setOptions(partial)`.
+
+### `persistStore<T, PersistedState = T>(initial: T, options): [Store<T>, SetStoreFunction<T>, PersistApi<T>]`
+
+`createStore(initial, persist(options))` returning the persist handle (typed) as the third element.
+
+### `createJSONStorage<S>(getStorage: () => StateStorage, options?: JsonStorageOptions): PersistStorage<S> | undefined`
+
+Wraps a string storage (`localStorage`, `sessionStorage`, an object with `getItem`/`setItem`/`removeItem`, sync or async `getItem`) as JSON. `getStorage` is called once, now; `undefined` when it throws (Safari private mode) or returns nothing. `JsonStorageOptions`: `reviver`, `replacer` for `JSON.parse`/`JSON.stringify`. `S` defaults to `never`, which fits any `persist` call (`PersistStorage`'s members are methods).
+
+### Types
+
+`StateStorage` (string adapter), `StorageValue<S>` (`{ state, version? }`, what is written), `PersistStorage<S>` (typed adapter, `getItem`/`setItem`/`removeItem` methods), `JsonStorageOptions`, `PersistOptions`, `PersistApi`, `PersistStoreApi<T>` (`StoreApi<T> & { persist: PersistApi<T> }`).
+
+## How it works
+
+- After every write through `setState`, the whole state is copied through JSON, `partialize`d, and written as `{ state, version }`.
+- Loading reads the key, migrates when the version differs, merges, and applies the result with the setter `persist` received (so middlewares applied before `persist` see it, those after do not). With a synchronous storage (`localStorage`, `sessionStorage`) and a synchronous `migrate`, this happens inside `createStore`: the stored state is there on the first read. With an async storage (or `migrate`), writes made while the load runs are kept, applied again on top of the loaded state, then saved.
+- Without storage, nothing is saved; in a browser (there is a `window`) a warning says so once per store; on the server it stays silent.
+
+## Examples
+
+```ts
+// any environment (Bun), with an in-memory storage
+import { createJSONStorage, createStore, persist, type StateStorage } from "sinway";
+
+const data = new Map<string, string>([["prefs", JSON.stringify({ state: { theme: "dark" }, version: 1 })]]);
+const memory: StateStorage = {
+  getItem: (key) => data.get(key) ?? null,
+  setItem: (key, value) => void data.set(key, value),
+  removeItem: (key) => void data.delete(key),
+};
+
+type Prefs = { theme: string; fontSize: number; draft: string };
+const initial: Prefs = { theme: "light", fontSize: 14, draft: "" };
+const [prefs, setPrefs, api] = createStore(
+  initial,
+  persist({
+    name: "prefs",
+    storage: createJSONStorage(() => memory),
+    version: 2,
+    partialize: (state) => ({ theme: state.theme, fontSize: state.fontSize }), // not the draft
+    migrate: (old) => ({ fontSize: 14, ...(old as { theme: string }) }), // version 1 had no fontSize
+  }),
+);
+
+console.log(prefs.theme, api.persist.hasHydrated()); // dark true
+setPrefs({ fontSize: 16, draft: "hello" });
+console.log(data.get("prefs")); // {"state":{"theme":"dark","fontSize":16},"version":2}
+```
+
+In a browser, the defaults are enough: `createStore({ count: 0 }, persist({ name: "counter" }))` saves to `localStorage`.
+
+## Pitfalls
+
+- **An async storage loads in a later microtask**: until then the state is the initial one and `hasHydrated()` is `false` (gate UI on `onFinishHydration`). Writes made meanwhile are kept and win over the stored values.
+- **JSON round trip**: `Date` becomes a string, `undefined` fields and functions disappear, `Map`/`Set` become `{}`. Use `reviver`/`replacer`, or `partialize` to plain data.
+- **Middleware order**: put `persist` before `temporal`; the other way round, loading is recorded as an undo step.
+- **Server rendering**: there is no `localStorage` on the server, so a persisted store renders its initial state there and the stored one in the browser. Render the persisted part after `onFinishHydration`, or use `skipHydration` and call `rehydrate()` after hydrating.
+- **Typing `createStore<Prefs>(…)` explicitly loses `api.persist`'s type**: type the initial value instead (`const initial: Prefs = …`), or use `persistStore`, whose third element is the persist API.
+- Before 1.1.0: loading was always asynchronous (also from `localStorage`) and a write made before it finished was overwritten by the stored value; every write warned when there was no storage (also on the server); `api.persist` was untyped and option callbacks received `object`.
+
+## Related
+
+- llms.store.txt — `createStore`, the setter
+- llms.middleware.txt — how middlewares compose
+- llms.temporal.txt — undo/redo (combine: `persist(...)`, then `temporal()`)

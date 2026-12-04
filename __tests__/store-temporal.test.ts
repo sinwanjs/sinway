@@ -215,7 +215,7 @@ describe("temporal middleware", () => {
     expect(t.canUndo()).toBe(false);
   });
 
-  it("default equality treats circular snapshots as unequal then diff throws", () => {
+  it("a partialize result that is not JSON throws before the write", () => {
     let tick = 0;
     const [, setState, api] = createStore(
       { n: 0 },
@@ -230,5 +230,6 @@ describe("temporal middleware", () => {
     const t = (api as TemporalStoreApi<{ n: number }>).temporal;
     expect(() => setState("n", 1)).toThrow();
     expect(t.getPast().length).toBe(0);
+    expect(api.getState().n).toBe(0);
   });
 });

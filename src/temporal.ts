@@ -20,6 +20,7 @@ import {
   transformStackBy,
   type Json0Op,
 } from "./ot.ts";
+import { reconcile } from "./modifiers.ts";
 import { interceptSetStore, type StoreApi, type StoreMiddleware } from "./store.ts";
 
 export type HistoryEntry = {
@@ -50,7 +51,11 @@ export type TemporalOptions<T extends object> = {
   mode?: "patches" | "ot";
   /** Max past entries retained (oldest dropped). Default 100. */
   limit?: number;
-  /** Slice of state to track. Defaults to full getState() JSON snapshot. */
+  /**
+   * Slice of state to track: an object with some of the state's top-level
+   * keys. Defaults to the whole state. The result is copied (JSON), so it may
+   * return store objects.
+   */
   partialize?: (state: T) => unknown;
   /** Skip recording when equal (default: JSON stringify compare). */
   equality?: (a: unknown, b: unknown) => boolean;
@@ -95,16 +100,52 @@ export type TemporalStoreApi<T extends object> = StoreApi<T> & {
 };
 
 function defaultPartialize<T extends object>(state: T): unknown {
-  return JSON.parse(JSON.stringify(state));
+  return state;
 }
 
-function defaultEquality(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
+function copyJson(value: unknown): unknown {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Write a tracked slice back into the store: keys in `next` are reconciled
+ * (removed keys inside them go, items matched by `id` keep their objects),
+ * keys that `current` had and `next` lacks are deleted, other keys stay.
+ */
+function applySlice<T extends object>(api: StoreApi<T>, current: unknown, next: unknown): void {
+  if (!isRecord(next) || !isRecord(current)) {
+    throw new Error(
+      "[sinway temporal] partialize must return an object of state keys",
+    );
   }
+  const state = api.getState();
+  const target: Record<string, unknown> = {};
+  for (const key of Object.keys(state)) target[key] = Reflect.get(state, key);
+  for (const key of Object.keys(current)) {
+    if (!(key in next)) delete target[key];
+  }
+  Object.assign(target, next);
+  api.setStore(reconcile(target as T, { merge: false }));
+}
+
+/** Run `fn` with recording paused, then restore the previous pause state. */
+function whilePaused(state: { paused: boolean }, fn: () => void): void {
+  const wasPaused = state.paused;
+  state.paused = true;
+  try {
+    fn();
+  } finally {
+    state.paused = wasPaused;
+  }
+}
+
+/** Snapshots are JSON copies, so comparing their JSON text cannot throw. */
+function defaultEquality(a: unknown, b: unknown): boolean {
+  return Object.is(a, b) || JSON.stringify(a) === JSON.stringify(b);
 }
 
 function createClientId(): string {
@@ -142,7 +183,7 @@ function createOpId(): string {
  */
 export function temporal<T extends object>(
   options: TemporalOptions<T> = {},
-): StoreMiddleware<T> {
+): StoreMiddleware<T, { temporal: TemporalApi<T> }> {
   const mode = options.mode ?? "patches";
   if (mode === "ot") {
     return createOtTemporal(options);
@@ -152,7 +193,7 @@ export function temporal<T extends object>(
 
 function createPatchesTemporal<T extends object>(
   options: TemporalOptions<T>,
-): StoreMiddleware<T> {
+): StoreMiddleware<T, { temporal: TemporalApi<T> }> {
   return (api) => {
     const limit = options.limit ?? 100;
     const partialize = options.partialize ?? defaultPartialize;
@@ -161,11 +202,11 @@ function createPatchesTemporal<T extends object>(
 
     const past: HistoryEntry[] = [];
     const future: HistoryEntry[] = [];
-    let paused = false;
+    const recording = { paused: false };
     let transactionDepth = 0;
     let transactionBefore: unknown | undefined;
 
-    const snapshot = (): unknown => partialize(api.getState());
+    const snapshot = (): unknown => copyJson(partialize(api.getState()));
 
     const pushEntry = (entry: HistoryEntry): void => {
       if (entry.patches.length === 0) return;
@@ -183,18 +224,14 @@ function createPatchesTemporal<T extends object>(
     };
 
     const applyEntry = (patches: Patch[]): void => {
-      paused = true;
-      try {
-        const currentPartial = partialize(api.getState());
-        const nextPartial = applyPatches(currentPartial, patches);
-        api.setStore(nextPartial as Partial<T>);
-      } finally {
-        paused = false;
-      }
+      whilePaused(recording, () => {
+        const currentPartial = snapshot();
+        applySlice(api, currentPartial, applyPatches(currentPartial, patches));
+      });
     };
 
     interceptSetStore(api, (next) => {
-      if (paused) {
+      if (recording.paused) {
         next();
         return;
       }
@@ -230,10 +267,10 @@ function createPatchesTemporal<T extends object>(
         transactionDepth = 0;
       },
       pause: () => {
-        paused = true;
+        recording.paused = true;
       },
       resume: () => {
-        paused = false;
+        recording.paused = false;
       },
       beginTransaction: () => {
         if (transactionDepth === 0) {
@@ -247,7 +284,7 @@ function createPatchesTemporal<T extends object>(
         if (transactionDepth > 0) return;
         const before = transactionBefore;
         transactionBefore = undefined;
-        if (before === undefined || paused) return;
+        if (before === undefined || recording.paused) return;
         recordFromTo(before, snapshot());
       },
       canUndo: () => past.length > 0,
@@ -273,7 +310,7 @@ function createPatchesTemporal<T extends object>(
 
 function createOtTemporal<T extends object>(
   options: TemporalOptions<T>,
-): StoreMiddleware<T> {
+): StoreMiddleware<T, { temporal: TemporalApi<T> }> {
   return (api) => {
     const limit = options.limit ?? 100;
     const partialize = options.partialize ?? defaultPartialize;
@@ -289,11 +326,11 @@ function createOtTemporal<T extends object>(
     const future: HistoryEntry[] = [];
     const pending: { id: string; op: Json0Op }[] = [];
 
-    let paused = false;
+    const recording = { paused: false };
     let transactionDepth = 0;
     let transactionBefore: unknown | undefined;
 
-    const snapshot = (): unknown => partialize(api.getState());
+    const snapshot = (): unknown => copyJson(partialize(api.getState()));
 
     const trimPast = (): void => {
       while (past.length > limit) {
@@ -304,14 +341,10 @@ function createOtTemporal<T extends object>(
 
     const applyOpToStore = (op: Json0Op): void => {
       if (op.length === 0) return;
-      paused = true;
-      try {
-        const currentPartial = partialize(api.getState());
-        const nextPartial = applyJson0(currentPartial, op);
-        api.setStore(nextPartial as Partial<T>);
-      } finally {
-        paused = false;
-      }
+      whilePaused(recording, () => {
+        const currentPartial = snapshot();
+        applySlice(api, currentPartial, applyJson0(currentPartial, op));
+      });
     };
 
     const pushUndoable = (op: Json0Op, id: string): void => {
@@ -357,7 +390,7 @@ function createOtTemporal<T extends object>(
     };
 
     interceptSetStore(api, (next) => {
-      if (paused) {
+      if (recording.paused) {
         next();
         return;
       }
@@ -419,13 +452,8 @@ function createOtTemporal<T extends object>(
           id: entry.id,
           clientId,
         });
-        // If the edit is still unacked, drop it from pending — the undo cancels it.
-        if (entry.id) {
-          const pendingIdx = pending.findIndex((p) => p.id === entry.id);
-          if (pendingIdx >= 0) {
-            pending.splice(pendingIdx, 1);
-          }
-        }
+        // An unacknowledged edit stays pending: it was already sent, and its
+        // echo acknowledges it. The undo is a new op after it.
         submitLocal(inverse, "undo", false);
       },
       redo: () => {
@@ -457,10 +485,10 @@ function createOtTemporal<T extends object>(
         transactionDepth = 0;
       },
       pause: () => {
-        paused = true;
+        recording.paused = true;
       },
       resume: () => {
-        paused = false;
+        recording.paused = false;
       },
       beginTransaction: () => {
         if (transactionDepth === 0) {
@@ -474,7 +502,7 @@ function createOtTemporal<T extends object>(
         if (transactionDepth > 0) return;
         const before = transactionBefore;
         transactionBefore = undefined;
-        if (before === undefined || paused) return;
+        if (before === undefined || recording.paused) return;
         recordFromTo(before, snapshot());
       },
       canUndo: () => undoStack.length > 0,
@@ -492,17 +520,19 @@ function createOtTemporal<T extends object>(
           }
         }
 
+        // Transform pairwise: the remote op past each pending op, and each
+        // pending op past the remote op as transformed so far.
         let transformed = cloneJson0Op(op);
-        for (const p of pending) {
-          transformed = transformJson0(transformed, p.op, "left");
+        for (let i = 0; i < pending.length; i++) {
+          const local = pending[i];
+          const remoteNext = transformJson0(transformed, local.op, "left");
+          pending[i] = {
+            id: local.id,
+            op: transformJson0(local.op, transformed, "right"),
+          };
+          transformed = remoteNext;
         }
         applyOpToStore(transformed);
-        for (let i = 0; i < pending.length; i++) {
-          pending[i] = {
-            id: pending[i].id,
-            op: transformJson0(pending[i].op, op, "right"),
-          };
-        }
         transformStacks(transformed);
       },
       ack: (id) => {

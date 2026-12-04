@@ -355,23 +355,29 @@ describe("persistStore", () => {
     expect(onFinish).toHaveBeenCalled();
   });
 
-  it("warns when storage is unavailable on set", () => {
+  it("warns once in a browser when storage is unavailable", () => {
     const warn = mock(() => {});
     const prev = console.warn;
     console.warn = warn;
+    const g = globalThis as { window?: unknown };
+    const hadWindow = "window" in g;
+    const prevWindow = g.window;
+    g.window = {};
     try {
       const [, setState] = persistStore(
         { count: 0 },
         { name: "none", storage: undefined, skipHydration: true },
       );
       setState("count", 1);
-      expect(warn).toHaveBeenCalled();
+      setState("count", 2);
+      expect(warn).toHaveBeenCalledTimes(1);
     } finally {
       console.warn = prev;
+      if (hadWindow) g.window = prevWindow;
+      else delete g.window;
     }
   });
-
-  it("defaults to no storage when localStorage is missing", () => {
+  it("defaults to no storage when localStorage is missing, silently on the server", () => {
     const warn = mock(() => {});
     const prevWarn = console.warn;
     console.warn = warn;
@@ -379,12 +385,13 @@ describe("persistStore", () => {
     const prev = g.localStorage;
     delete g.localStorage;
     try {
-      const [, setState] = persistStore(
+      const [state, setState] = persistStore(
         { count: 0 },
         { name: "no-ls", skipHydration: true },
       );
       setState("count", 1);
-      expect(warn).toHaveBeenCalled();
+      expect(state.count).toBe(1);
+      expect(warn).not.toHaveBeenCalled();
     } finally {
       console.warn = prevWarn;
       if (prev === undefined) {
@@ -394,7 +401,6 @@ describe("persistStore", () => {
       }
     }
   });
-
   it("uses localStorage by default when available", () => {
     const map = new Map<string, string>();
     const fake: StateStorage = {

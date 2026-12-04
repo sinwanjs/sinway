@@ -1,0 +1,56 @@
+# sinway — ot
+
+> Source: src/ot.ts · Import: sinway · Types: dist/ot.d.ts
+
+## Purpose
+
+Typed helpers over `ot-json0` (the json0 operational transform used by ShareDB), plus `diffJson0`, which turns a before/after pair into a json0 operation. `temporal({ mode: "ot" })` is built on them; use them directly to build or test a collaborative backend for the same documents.
+
+## API
+
+- `diffJson0(before, after): Json0Op` — the json0 op from `before` to `after`: object keys as `oi`/`od` (insert/delete, both for a replace), same-length array items as `li`/`ld` at their index; an array whose length changed is replaced as a whole at its path. Throws `[sinwan ot] Cannot replace root snapshot; partialize must return an object` (or `… root array …`) when the root itself would be replaced.
+- `applyJson0(snapshot, op): unknown` — applies `op` to a copy of `snapshot` (the input is not changed).
+- `invertJson0(op): Json0Op` — the op that undoes `op` (needs the `od`/`ld` values, which `diffJson0` includes).
+- `transformJson0(op, otherOp, side: OtSide): Json0Op` — `op` rewritten to apply after `otherOp` (both made from the same document). `side` breaks ties at the same position: `"left"` goes first. The two clients of a conflict must use opposite sides.
+- `composeJson0(op1, op2): Json0Op` — one op equal to `op1` then `op2`.
+- `getJson0Type(): Json0Type` — the raw `ot-json0` type object (`name`, `create`, `apply`, `invert`, `transform`, `compose`).
+- `cloneJson0Op(op)` — internal: JSON copy of an op (every helper copies its inputs; `ot-json0` mutates them).
+- `transformStackBy(stack, by, side = "left")` — internal: transforms every op of an undo/redo stack in place and drops the ones that became empty.
+
+Types: `Json0Op` (`Json0Component[]`), `Json0Component` (`{ p: path, oi?, od?, li?, ld?, lm?, na?, si?, sd?, t?, o? }`), `Json0Type`, `OtSide` (`"left" | "right"`).
+
+## How it works
+
+`ot-json0` (a dependency) does the work; every helper copies its arguments through JSON first. `diffJson0` walks plain objects and arrays like `diff` in llms.patch.txt.
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { applyJson0, composeJson0, diffJson0, invertJson0, transformJson0, type Json0Op } from "sinway";
+
+const doc = { title: "a", list: ["x", "y"] };
+const edit = diffJson0(doc, { title: "b", list: ["x", "Y"] });
+console.log(JSON.stringify(edit)); // [{"p":["title"],"od":"a","oi":"b"},{"p":["list",1],"ld":"y","li":"Y"}]
+console.log(JSON.stringify(applyJson0(applyJson0(doc, edit), invertJson0(edit)))); // {"title":"a","list":["x","y"]}
+
+// Two concurrent inserts at index 0 of the same list: each side transforms the other's op.
+const mine: Json0Op = [{ p: ["list", 0], li: "m" }];
+const theirs: Json0Op = [{ p: ["list", 0], li: "t" }];
+const here = applyJson0(applyJson0(doc, mine), transformJson0(theirs, mine, "right"));
+const there = applyJson0(applyJson0(doc, theirs), transformJson0(mine, theirs, "left"));
+console.log(JSON.stringify(here) === JSON.stringify(there), JSON.stringify((here as typeof doc).list)); // true ["m","t","x","y"]
+
+console.log(JSON.stringify(composeJson0([{ p: ["title"], od: "a", oi: "b" }], [{ p: ["title"], od: "b", oi: "c" }]))); // [{"p":["title"],"od":"a","oi":"c"}]
+```
+
+## Pitfalls
+
+- `diffJson0` never emits list insertions or deletions: a list that grows or shrinks becomes one replace of the whole list (concurrent additions to one list do not merge).
+- The root of the document must be an object (no root replace in json0).
+- `od`/`ld` carry the old value: ops are only invertible and transformable with them; build ops with `diffJson0` or include the values.
+
+## Related
+
+- llms.temporal.txt — `mode: "ot"`, `receiveRemote`
+- llms.patch.txt — the local patch format

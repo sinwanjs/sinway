@@ -7,12 +7,14 @@
 
 import { batch } from "sinwan/reactivity";
 import {
-  $RAW,
-  wrap,
-  syncStoreFromRaw,
+  collectTouched,
   reconcileIntoRaw,
+  syncStoreFromRaw,
+  unwrapValue,
+  wrap,
   type StoreNode,
 } from "./_internal.ts";
+import { isStoreModifier } from "./modifiers.ts";
 
 /**
  * Create a mutable reactive store proxy.
@@ -40,14 +42,17 @@ export function modifyMutable<T extends object>(
   state: T,
   modifier: (state: T) => T,
 ): void {
-  const raw = (state as any)[$RAW] ?? state;
+  const raw = unwrapValue(state);
   batch(() => {
-    const result = modifier(raw as T);
-    if (result !== raw) {
-      // Modifier returned a new object (e.g. produce) — reconcile it
-      // with merge=false so deletions in the result are honored.
-      reconcileIntoRaw(raw, result, null, false);
-    }
-    syncStoreFromRaw(raw);
+    const [, nodes] = collectTouched(() => {
+      const result = modifier(raw);
+      if (result !== raw) {
+        // Modifier returned a new object (e.g. produce) — reconcile it
+        // with merge=false so deletions in the result are honored.
+        reconcileIntoRaw(raw, result, null, false);
+      }
+    });
+    // A plain function may have changed any object under the state.
+    syncStoreFromRaw(isStoreModifier(modifier) ? [] : [raw], nodes);
   });
 }

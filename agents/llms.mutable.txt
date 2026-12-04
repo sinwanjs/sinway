@@ -1,0 +1,61 @@
+# sinway — mutable
+
+> Source: src/mutable.ts · Import: sinway · Types: dist/mutable.d.ts
+
+## Purpose
+
+`createMutable` makes a store you write to directly (`cart.count++`, `cart.items.push(x)`), still tracked per property. `modifyMutable` applies a modifier (`reconcile`, `produce`, or your own function) to one in a single batch. Use it when the store has one owner and a setter would only add ceremony; use `createStore` when writes should go through one place (middlewares, undo, persistence need `createStore`).
+
+## API
+
+### `createMutable<T extends object>(state: T, options?: { name?: string }): T`
+
+Returns a proxy over `state` (not a copy: the object is now owned by the store). Reads track per property, like `createStore`; assignments and `delete` write and notify (effects re-run in a microtask, as after a signal write; wrap several assignments in `batch()` to apply them at once). Index writes past the end and `length` writes update `length` and the affected indexes. The array methods `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin` run in one batch and update every index and `length`. `options.name` is accepted and unused.
+
+### `modifyMutable<T extends object>(state: T, modifier: (state: T) => T): void`
+
+Calls `modifier` with the raw object inside one `batch`. A modifier that mutates and returns the same object is applied as is (every object under the state is re-checked, so readers of anything it changed are notified); one that returns another object (`produce`) is reconciled into the store (by position, keys it lacks are removed). The type wants a return value: return the state from a mutation-style modifier.
+
+## How it works
+
+Both functions use the proxy of llms._internal.txt with `isMutable = true`: the `set` trap writes the raw object and the property's signal (`writeProp`), `deleteProperty` sets the signal to `undefined` and keeps it for later writes. Nested objects read from a mutable store are mutable too.
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { createMutable, modifyMutable, reconcile } from "sinway";
+import { effect, nextTick } from "sinwan/reactivity";
+
+const cart = createMutable({ items: [] as { id: number; qty: number }[], coupon: "" });
+
+const totals: number[] = [];
+effect(() => {
+  totals.push(cart.items.reduce((sum, item) => sum + item.qty, 0));
+});
+
+cart.items.push({ id: 1, qty: 2 }); // one batch: effects run before push returns
+console.log(totals); // [ 0, 2 ]
+cart.items[0].qty++; // a plain assignment: effects run in a microtask, like a signal write
+cart.coupon = "SPRING";
+await nextTick();
+console.log(totals); // [ 0, 2, 3 ]
+
+// Replace the list from a server response, keeping item 1's object (matched by id).
+modifyMutable(cart.items, reconcile([{ id: 1, qty: 5 }, { id: 2, qty: 1 }]));
+console.log(totals.at(-1), cart.items.length); // 6 2
+```
+
+## Pitfalls
+
+- **Sorting and the other in-place methods return the store** (`cart.items.sort() === cart.items`); `splice` returns the removed raw items. `cart.items.push === cart.items.push` is `false` (a new wrapper per read).
+- **`createMutable(obj)` twice returns the same proxy**; `createStore(obj)` over the same object is a separate, read-only proxy sharing the same signals.
+- Everything in llms.store.txt's Pitfalls about plain data, the compiler and `<For>` rows applies here too.
+- No middlewares: `persist` and `temporal` need `createStore`.
+- Before 1.1.0: `list[list.length] = x` did not update `length` and `list.length = 0` left the old items readable; `modifyMutable` with a plain function could miss readers of objects it changed.
+
+## Related
+
+- llms.store.txt — `createStore`, the setter forms
+- llms.modifiers.txt — `produce`, `reconcile` for `modifyMutable`
+- llms._internal.txt — the proxy and the array method wrappers

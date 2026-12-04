@@ -1,0 +1,38 @@
+# sinway
+
+> Fine-grained stores for Sinwan: `createStore` gives a read-only proxy whose properties track one by one, and a setter for paths, updaters and merges; `createMutable` gives a store you assign to. Middlewares add persistence (`persist`) and undo/redo (`temporal`, including collaborative undo over json0 OT). Stores use the app's `sinwan/reactivity` signals, so they work with effects, `computed` and JSX. Read "Rules" before writing store code.
+
+These files describe the `sinway` package for coding agents. Each file under `agents/` documents one source file (`agents/llms.<name>.txt` ↔ `src/<name>.ts`), and every `dist/*.d.ts` names its doc in its first line. Sinwan itself is documented in `node_modules/sinwan/agents/llms.txt`, the compiler that makes store reads reactive in `node_modules/sinwan-compiler/agents/llms.txt`.
+
+## Rules
+
+- **Read the store where the value is used**: `{state.count}`, `class={state.user.active ? "on" : ""}`, `when={state.todos.length > 0}`. The compiler (sinwan-compiler 1.5.1+) makes each read reactive for stores made with `createStore`/`createMutable`/`persistStore` in the component, at module level, or imported, and for `api.store.x`. `const { count } = state` in a component body is a snapshot. [store](llms.store.txt)
+- **Write with the setter, by path**: `setState("todos", 0, "done", true)`, `setState("count", (n) => n + 1)`, append with `setState("todos", state.todos.length, item)` or `setState("todos", (l) => [...l, item])` (items keep their objects either way). `state.x = 1` throws. `setState({ ... })` merges deeply. Each call updates the readers once. [store](llms.store.txt)
+- **Lists**: `<For each={state.todos}>{(t) => <li>{t.title}</li>}</For>` updates one text when one title changes; rows are kept when the list changes. For a store list that arrives through props, render a `cc` row component (`<Row todo={t} />`). Use `reconcile(next)` for server data. [store](llms.store.txt), [modifiers](llms.modifiers.txt)
+- **Plain data only**: objects and arrays are tracked; class instances, `Date`, `Map`, `Set`, `URL`, typed arrays are stored as is and are not reactive inside (replace them to notify). [store](llms.store.txt)
+- **`createMutable`**: assign directly (`cart.items.push(x)`, `cart.coupon = "A"`). [mutable](llms.mutable.txt)
+- **Middlewares go after the initial state, `persist` before `temporal`**: `createStore(init, persist({ name }), temporal())`; `api.persist` and `api.temporal` are typed. Type the initial value (`const init: State = …`), not `createStore<State>(…)`, or the middleware fields lose their type. [middleware](llms.middleware.txt)
+- **`persist` loads synchronously from `localStorage`**; async storages load in a microtask, and writes made meanwhile win. Server renders have no `localStorage`. [persist](llms.persist.txt)
+- **Undo/redo restore the tracked slice exactly** (keys added since are removed); `partialize` returns an object of state keys. [temporal](llms.temporal.txt)
+- **Server rendering**: a module-level store is shared by every request; create request state in the component or provide it through context.
+- **Changes in sinway 1.1.0**: each Pitfalls section ends with what behaved differently before ("Before 1.1.0").
+
+## Stores
+
+- [index](llms.index.txt): every export and its doc
+- [store](llms.store.txt): `createStore`, the setter forms, `Store`, `DeepReadonly`
+- [mutable](llms.mutable.txt): `createMutable`, `modifyMutable`
+- [modifiers](llms.modifiers.txt): `produce`, `reconcile`
+- [unwrap](llms.unwrap.txt): `unwrap` — the plain data behind a store
+- [_internal](llms._internal.txt): the proxy, the per-property signals and the sync (internal)
+
+## Middlewares
+
+- [middleware](llms.middleware.txt): `StoreApi`, `StoreMiddleware`, `interceptSetStore`, `afterSetStore`, `interceptGetState`, `afterGetState`, `applyMiddlewares`
+- [persist](llms.persist.txt): `persist`, `persistStore`, `createJSONStorage`
+- [temporal](llms.temporal.txt): `temporal` — undo/redo, transactions, collaborative OT
+
+## History formats
+
+- [patch](llms.patch.txt): `diff`, `applyPatches`
+- [ot](llms.ot.txt): `diffJson0`, `applyJson0`, `invertJson0`, `transformJson0`, `composeJson0`, `getJson0Type`

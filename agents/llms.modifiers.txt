@@ -1,0 +1,63 @@
+# sinway — modifiers
+
+> Source: src/modifiers.ts · Import: sinway · Types: dist/modifiers.d.ts
+
+## Purpose
+
+Two modifier factories for `setState` (at the top level or at a path) and `modifyMutable`: `produce` writes an update as mutations of a draft (Immer style); `reconcile` applies a new snapshot (a server response) onto the current state, keeping the objects that match so rows are not remounted.
+
+## API
+
+### `produce<T extends object>(fn: (draft: T) => void): (state: T) => T`
+
+Returns a modifier that deep-copies the current value (plain objects and arrays, getters kept; class instances, `Date`, `Map` are shared, not copied), runs `fn` on a mutable draft of the copy, and returns the plain result. The original is never touched. The store then **reconciles** the result into its current objects, by position: changed fields update, deleted keys are removed, unchanged objects keep their proxy.
+
+- `setState(produce((d) => { … }))` at the top level, `setState("user", produce((u) => { u.name = "Ada"; delete u.nick; }))` at a path, `modifyMutable(m, produce(...))`: the same rules.
+
+### `reconcile<T>(value: T, options?: { key?: string | null; merge?: boolean }): (state: T) => T`
+
+Returns a modifier that writes `value` into the current object in place:
+
+- objects: every key of `value` is set (recursing into objects present on both sides); keys missing from `value` are deleted, unless `merge: true`;
+- arrays: with `key` (default `"id"`), items of `value` whose key matches a current item reuse and update that object, the others are inserted as given, and the array takes `value`'s order and length; `key: null` matches by position;
+- a non-object `value` replaces the current value.
+
+### `isReconcileModifier(fn)`, `isProduceModifier(fn)`, `isStoreModifier(fn)` — internal
+
+`true` for functions made by `reconcile`, by `produce`, by either (they carry a private symbol). The store reconciles a produced value instead of assigning it, and skips re-checking whole subtrees after these modifiers (they report the objects they change). Not exported from `sinway`.
+
+## How it works
+
+Both return marked functions `(state) => state`. `setState` calls them with the raw value (at the path, or the root); `reconcile` writes into the existing objects, and a produced value is reconciled the same way, so the store keeps their proxies and only the changed fields notify.
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { createStore, produce, reconcile, unwrap } from "sinway";
+
+type User = { id: number; name: string; nick?: string };
+const [state, setState] = createStore({ users: [{ id: 1, name: "ada", nick: "a" }, { id: 2, name: "bob" }] as User[] });
+
+const ada = state.users[0];
+// A server response: user 1 renamed (nick gone), user 2 gone, user 3 new. User 1's object (and proxy) is kept.
+setState("users", reconcile([{ id: 1, name: "Ada" }, { id: 3, name: "cy" }]));
+console.log(state.users[0] === ada, JSON.stringify(unwrap(state.users))); // true [{"id":1,"name":"Ada"},{"id":3,"name":"cy"}]
+
+// Mutation style on one branch: the produced object replaces users[1].
+setState("users", 1, produce((u: User) => { u.name = "Cy"; u.nick = "c"; }));
+console.log(JSON.stringify(unwrap(state.users[1]))); // {"id":3,"name":"Cy","nick":"c"}
+```
+
+## Pitfalls
+
+- **`produce` copies the whole value on every call** (plain data): fine for forms and small branches; for one field use a path setter.
+- **`reconcile` at the top level without `merge` deletes keys** missing from the snapshot. A top-level `setState({ ... })` already merges deeply (`merge: true`, matched by `id`).
+- Items without the key (`id`) are replaced, not matched: pass `{ key: "uuid" }` or `{ key: null }`.
+- Before 1.1.0: top-level `produce` lost deletions and `produce` gave every nested object a new proxy; an item that `reconcile` moved to another index got a new proxy.
+
+## Related
+
+- llms.store.txt — where the modifiers are called (`setState`)
+- llms.mutable.txt — `modifyMutable`
+- llms._internal.txt — `reconcileIntoRaw`

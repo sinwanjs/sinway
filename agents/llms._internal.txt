@@ -1,0 +1,67 @@
+# sinway — _internal
+
+> Source: src/_internal.ts · Import: internal (not exported from `sinway`) · Types: dist/_internal.d.ts
+
+## Purpose
+
+The machinery under every store: the proxy that turns property reads into signal reads, the per-property signals, the write-time updates of those signals, and the in-place reconcile used by `reconcile`, `produce`, `modifyMutable` and object merges. Read it to understand what a store tracks.
+
+## API
+
+All internal (used by store.ts, mutable.ts, modifiers.ts, unwrap.ts, persist.ts).
+
+- `$RAW`, `$PROXY`, `$IS_MUTABLE` — symbols the proxy answers without tracking: the raw object, the proxy itself, and whether it is writable. `unwrap` and `readInitialRaw` use `$RAW`.
+- `type StoreNode = object`.
+- `isWrappable(value): value is object` — `true` for arrays and plain objects (prototype `Object.prototype`, `null`, or a plain object of another realm). Everything else is stored as is.
+- `ensureSignals(target)` — the `Map<key, Signal>` of a raw object (a `WeakMap` keyed by the raw object, shared by every proxy over it). Signals hold raw values.
+- `readProp(target, key)` — the key's raw value, tracked; creates the signal from the raw object on first read, also for missing keys.
+- `writeProp(target, key, value)` — writes the unwrapped value into the raw object, then `afterWrite`. Returns `false` when the raw write fails (frozen).
+- `deleteProp(target, key)` — deletes the raw key, then `afterWrite` (the key's signal becomes `undefined` and stays for later writes).
+- `afterWrite(target, key, prevLength)` — after a raw write: updates the key's signal, an array's `length` and the indexes it gained or lost, and the key list.
+- `wrapValue(value, isMutable?)` / `unwrapValue(value)` — the proxy of a raw object (from the cache; a proxy is kept as is) / the raw object of a proxy.
+- `wrap(target, isMutable?)` — the proxy of a raw object, created once per object and mutability (`createStore` uses `false`, `createMutable` `true`).
+- `syncStoreFromRaw(deep, nodes?)` — in one `batch`: re-checks every signal of the `nodes` (one level each) and of every object under the `deep` values (whole subtrees, for changes made by user functions on raw objects).
+- `collectTouched(fn)` — runs `fn` and returns `[result, objects]`: the raw objects `reconcileIntoRaw` changed meanwhile, for the caller to re-check.
+- `reconcileIntoRaw(target, source, keyProp, merge)` — writes `source` into `target` in place (llms.modifiers.txt describes the rules) and returns `target`, or `source` when either is not a plain object/array; the same object on both sides is left alone.
+
+## How it works
+
+- `get` trap: the symbols above; accessors run with the proxy as `this` (so what they read is tracked); a frozen (non-configurable, non-writable) property is returned as is (Proxy invariant); on a mutable array the mutating methods are replaced by wrappers that run in one `batch`, refresh `length`, the indexes that changed and the key list, and return the proxy for `sort`/`reverse`/`fill`/`copyWithin`; inherited members (`find`, `Symbol.iterator`) are returned untracked (methods run with the proxy as `this`, so the elements they read are tracked); everything else goes through `readProp` and `wrapValue` with the proxy's own mutability.
+- `set` / `deleteProperty` traps throw on a `createStore` proxy (`Store is read-only. Use setStore() or createMutable().`, `Store is read-only.`) and write through `writeProp`/`deleteProp` on a mutable one (an accessor's setter runs instead; one without setter rejects the write).
+- `has` and `ownKeys` track the object's key list (one signal per object: `in` re-runs when any key is added or removed); `getOwnPropertyDescriptor` forwards.
+- Writes never sweep from the root: `createStore`'s setter calls `afterWrite` on each object along a path, collects the objects `reconcileIntoRaw` touched, and re-checks the old and new values of plain updater functions.
+
+## Examples
+
+```ts
+// any environment (Bun): what a store tracks
+import { createStore } from "sinway";
+import { effect } from "sinwan/reactivity";
+
+const [state, setState] = createStore<{ user: { name: string; email?: string }; tags: string[] }>({
+  user: { name: "ada" },
+  tags: ["a"],
+});
+
+const runs = { name: 0, email: 0, firstTag: 0 };
+effect(() => { state.user.name; runs.name++; });
+effect(() => { state.user.email; runs.email++; }); // a missing key is tracked too
+effect(() => { state.tags[0]; runs.firstTag++; });
+
+setState("user", "name", "Ada"); // only the name effect
+setState("user", "email", "a@x.io"); // only the email effect
+setState("tags", state.tags.length, "b"); // index 1: nobody read it
+console.log(JSON.stringify(runs)); // {"name":2,"email":2,"firstTag":1}
+```
+
+## Pitfalls
+
+- **Writing to a raw object directly (`getState()`, `unwrap()`) notifies nobody**: sinway re-checks only what its own writes changed. Use the setter, or `modifyMutable` with a function.
+- **`in` is tracked per object, not per key**: an effect reading `"a" in obj` re-runs when any key is added or removed.
+- Before 1.1.0: proxies were not cached (identity changed when a parent was replaced), the sync walked only the paths read so far (stale values after a replacement), keys were not tracked, mutable index/`length` writes left stale signals, and class instances, typed arrays, `URL` and frozen objects were wrapped and threw when read.
+
+## Related
+
+- llms.store.txt, llms.mutable.txt — the public stores
+- llms.modifiers.txt — `reconcile`
+- node_modules/sinwan/agents/reactivity/llms.signal.txt — the signals underneath

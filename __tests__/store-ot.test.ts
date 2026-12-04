@@ -189,23 +189,27 @@ describe("temporal mode ot", () => {
     expect(t.getPending().length).toBe(0);
   });
 
-  it("cancels unacked edit from pending on undo", () => {
+  it("keeps an unacked edit pending on undo (its echo acknowledges it)", () => {
     const events: OtOpEvent[] = [];
     const [, setState, api] = createStore(
       { n: 0 },
       temporal({ mode: "ot", onOp: (e) => events.push(e) }),
     );
-    const t = (api as TemporalStoreApi<{ n: number }>).temporal;
+    const t = api.temporal;
     setState("n", 3);
     expect(t.getPending().length).toBe(1);
     t.undo();
     expect(api.getState().n).toBe(0);
-    // Original edit removed; undo op is now pending.
-    expect(t.getPending().some((p) => p.id === events[0].id)).toBe(false);
-    expect(t.getPending().length).toBe(1);
+    // The edit was already sent: it stays pending, the undo op follows it.
+    expect(t.getPending().map((p) => p.id)).toEqual([events[0].id, events[1].id]);
     expect(events.at(-1)?.kind).toBe("undo");
+    // A server echoes both in order: the client agrees with the server.
+    let server: unknown = { n: 0 };
+    for (const e of events) server = applyJson0(server, e.op);
+    for (const e of events) t.receiveRemote(e.op, { id: e.id, clientId: e.clientId });
+    expect(api.getState()).toEqual(server as { n: number });
+    expect(t.getPending()).toEqual([]);
   });
-
   it("patches mode rejects receiveRemote and ack", () => {
     const [, , api] = createStore({ n: 0 }, temporal());
     const t = (api as TemporalStoreApi<{ n: number }>).temporal;

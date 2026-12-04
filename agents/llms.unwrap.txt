@@ -1,0 +1,52 @@
+# sinway — unwrap
+
+> Source: src/unwrap.ts · Import: sinway · Types: dist/unwrap.d.ts
+
+## Purpose
+
+`unwrap` turns a store (or a value read from one) back into the plain data behind it: for `JSON.stringify` of a snapshot, comparing with `structuredClone`, passing to a library that must not see proxies, or reading without subscribing.
+
+## API
+
+### `unwrap<T>(item: T): T`
+
+- A store proxy → its raw object. Nested proxies stored inside it (a store placed in another store) are replaced by their raw objects, in place.
+- A frozen object or array → a shallow copy with unwrapped children (the original stays frozen).
+- Anything else (primitives, plain objects, `Date`, `Map`) → returned as is. Cycles are safe.
+
+Not the same function as `unwrap` from `sinwan/reactivity` (which resolves getters and signals in props).
+
+## How it works
+
+Reads the proxy's `$RAW` key (llms._internal.txt), which the proxy answers without tracking, then walks the children once (a `Set` of seen objects stops cycles).
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { createStore, unwrap } from "sinway";
+import { effect } from "sinwan/reactivity";
+
+const [state, setState] = createStore({ items: [{ id: 1, qty: 1 }] });
+
+let runs = 0;
+effect(() => {
+  runs++;
+  unwrap(state).items.length; // not tracked: read without subscribing
+});
+setState("items", state.items.length, { id: 2, qty: 1 });
+console.log(runs, JSON.stringify(unwrap(state))); // 1 {"items":[{"id":1,"qty":1},{"id":2,"qty":1}]}
+
+const copy = structuredClone(unwrap(state)); // proxies cannot be cloned; raw objects can
+console.log(copy.items.length); // 2
+```
+
+## Pitfalls
+
+- **The result is the live raw object**, not a copy: mutating it changes the store without notifying anyone, and later writes change what you kept. Copy it (`structuredClone(unwrap(state))`) to keep a snapshot.
+- Reading through `unwrap` does not subscribe: in JSX or an effect, read the store itself.
+
+## Related
+
+- llms.store.txt — `createStore`, `api.getState()` (also the raw object)
+- llms._internal.txt — `$RAW`, `unwrapValue`

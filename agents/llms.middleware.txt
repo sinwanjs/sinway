@@ -1,0 +1,84 @@
+# sinway — middleware
+
+> Source: src/middleware.ts · Import: sinway · Types: dist/middleware.d.ts
+
+## Purpose
+
+Middlewares extend `createStore` the way Zustand's do: logging, validation, persistence (`persist`), history (`temporal`), syncing. A middleware is a function that receives the store's handle once and wraps its `setStore` (or `getState`) or attaches fields to it. The helpers here do the wrapping.
+
+## API
+
+### `interface StoreApi<T extends object>`
+
+`{ store: Store<T>; setStore: SetStoreFunction<T>; getState: () => T; name?: string }` — the third element of `createStore`'s tuple. `getState()` returns the raw state (plain object, live, untracked).
+
+### `type StoreMiddleware<T extends object, Ext extends object = {}> = (api: StoreApi<T>) => void`
+
+Runs once, right after the store is created. Its parameter is bivariant, so a middleware built for `object` fits any store. `Ext` (type only) names the fields it adds to the handle: `persist()` is a `StoreMiddleware<T, { persist: PersistApi<T> }>`, so `createStore`'s third element has `api.persist`. Declare it on your own middleware factories to type what they attach.
+
+### `interceptSetStore(api, intercept: (next: () => void) => void): void`
+
+Replaces `api.setStore` with a function that calls `intercept`; `next()` runs the previous setter with the same arguments. Not calling `next` drops the write.
+
+### `afterSetStore(api, after: () => void): void`
+
+Runs `after` after every write that went through `api.setStore`.
+
+### `interceptGetState(api, intercept: (next: () => T) => T): void`
+
+Wraps `api.getState`; return the value callers should see. Reactive reads (`state.x`) do not go through it.
+
+### `afterGetState(api, after: (state: T) => void): void`
+
+Runs `after` on every `getState()` result.
+
+### `applyMiddlewares(api, middlewares): StoreApi<T>`
+
+Calls each middleware with `api`, left to right (what `createStore` does with its extra arguments).
+
+## How it works
+
+Each `interceptSetStore` wraps the current `api.setStore`, so the middleware applied last is the outermost: it sees every write first and decides when the inner ones run. `createStore` returns `api.setStore` after all middlewares ran; a middleware that keeps a reference to the setter it found (`persist` does, for hydration) skips the ones applied after it.
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { afterSetStore, createStore, interceptSetStore, type StoreMiddleware } from "sinway";
+
+type Counter = { count: number };
+
+const log: string[] = [];
+const logger: StoreMiddleware<Counter> = (api) => {
+  afterSetStore(api, () => log.push(`count=${api.getState().count}`));
+};
+
+// A lock: while locked, writes are dropped (next() is not called).
+let locked = false;
+const lockable: StoreMiddleware<Counter> = (api) => {
+  interceptSetStore(api, (next) => {
+    if (!locked) next();
+  });
+};
+
+const [state, setState] = createStore<Counter>({ count: 0 }, { name: "counter" }, logger, lockable);
+setState("count", 2);
+locked = true;
+setState("count", 99); // dropped before logger runs (lockable is outermost)
+locked = false;
+setState("count", (n) => n + 1);
+console.log(state.count, log); // 3 [ "count=2", "count=3" ]
+```
+
+## Pitfalls
+
+- **Order matters**: `createStore(init, persist(...), temporal())` keeps hydration out of the undo history; `temporal()` before `persist(...)` records the hydration as an undo step.
+- **Write through `next()` or `api.setStore`, never into `getState()`**: the raw object changes but no signal is notified. To reject a write, do not call `next()`.
+- `interceptGetState` does not affect reactive reads, only `getState()` callers (`persist`, `temporal`, your code).
+- A middleware that attaches fields must also declare them in its type (`StoreMiddleware<T, { audit: AuditApi }>`) for `api.audit` to be typed; the runtime does not check it.
+- Before 1.1.0: `StoreMiddleware` had no `Ext` parameter and the fields middlewares added were untyped (`api.persist` was a type error).
+
+## Related
+
+- llms.store.txt — `createStore` (how middlewares are passed)
+- llms.persist.txt, llms.temporal.txt — middlewares built with these helpers

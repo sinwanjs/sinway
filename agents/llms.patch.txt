@@ -1,0 +1,54 @@
+# sinway — patch
+
+> Source: src/patch.ts · Import: sinway · Types: dist/patch.d.ts
+
+## Purpose
+
+A small patch format for JSON data: `diff` compares two values and returns the changes and their inverses; `applyPatches` applies a list to a copy. `temporal`'s default mode stores these. Use them directly to sync or log changes of plain data.
+
+## API
+
+### `diff(before: unknown, after: unknown): PatchPair`
+
+`{ patches, inversePatches }`. Plain objects (prototype `Object.prototype`) are compared key by key (`add`, `remove`, nested changes); arrays of the same length index by index; an array whose length changed, a type change, a primitive change or any other object is one `replace` of that node. Values in patches are JSON copies. `inversePatches` are in reverse order, ready to apply to `after` to get `before`.
+
+### `applyPatches(state: unknown, patches: readonly Patch[]): unknown`
+
+Returns a new value (JSON copy of `state` with the patches applied in order); `state` is not changed. A path through a missing parent throws `[sinwan patch] Cannot set key …` / `Cannot walk path at key …`. `add` at an array's length appends; `remove` of an array index splices. An empty path replaces (or, for `remove`, clears to `undefined`) the whole value.
+
+### Types
+
+- `Patch`: `{ op: "add" | "replace"; path; value }` or `{ op: "remove"; path; value? }` (the removed value, kept for inspection).
+- `PatchPath`: `readonly (string | number)[]` (keys, not an RFC 6902 pointer string).
+- `PatchPair`: `{ patches: Patch[]; inversePatches: Patch[] }`.
+
+## How it works
+
+A recursive walk with `JSON.stringify` equality on each node; patches clone values through JSON, so only JSON data survives (`Date` → string, `undefined` dropped).
+
+## Examples
+
+```ts
+// any environment (Bun)
+import { applyPatches, diff } from "sinway";
+
+const before = { title: "a", tags: ["x"], meta: { draft: true } };
+const after = { title: "b", tags: ["x", "y"], meta: {} };
+
+const { patches, inversePatches } = diff(before, after);
+console.log(JSON.stringify(patches));
+// [{"op":"replace","path":["title"],"value":"b"},{"op":"replace","path":["tags"],"value":["x","y"]},{"op":"remove","path":["meta","draft"],"value":true}]
+console.log(JSON.stringify(applyPatches(before, patches)) === JSON.stringify(after)); // true
+console.log(JSON.stringify(applyPatches(after, inversePatches)) === JSON.stringify(before)); // true
+```
+
+## Pitfalls
+
+- Not RFC 6902 JSON Patch: paths are arrays and there are no `move`/`copy`/`test` ops.
+- A list that grows or shrinks is replaced whole: patches of large lists are large; inserting into a list is not expressed as an insertion.
+- Only JSON data: class instances (other than plain objects) are replaced, not diffed, and lose their prototype in the copy.
+
+## Related
+
+- llms.temporal.txt — the `"patches"` history
+- llms.ot.txt — the json0 equivalent (`diffJson0`)

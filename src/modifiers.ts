@@ -1,48 +1,50 @@
 /**
  * Sinway — Modifiers
  *
- * produce  : Immer-style draft proxy for mutation-style updates.
+ * produce  : Immer-style draft for mutation-style updates.
  * reconcile: reconcile an incoming snapshot against existing state.
+ *
+ * Both return marked functions: the store applies a produced value by
+ * reconciling it into the current objects (deletions kept, unchanged objects
+ * reused), and a reconcile modifier writes in place.
  */
 
-import { $RAW, isWrappable, reconcileIntoRaw } from "./_internal.ts";
+import { isWrappable, reconcileIntoRaw, unwrapValue } from "./_internal.ts";
 import { createMutable } from "./mutable.ts";
 import { unwrap } from "./unwrap.ts";
 
+const RECONCILE_MARK = Symbol("sinway.reconcile");
+const PRODUCE_MARK = Symbol("sinway.produce");
+
+type Marked = { [RECONCILE_MARK]?: true; [PRODUCE_MARK]?: true };
+
 // ─── produce ───────────────────────────────────────────────
 
+/** Copy arrays and plain objects (getters kept); anything else is shared. */
 function deepClone<T>(value: T): T {
+  if (!isWrappable(value)) return value;
   if (Array.isArray(value)) {
-    const arr = value as any[];
-    const len = arr.length;
-    const clone = new Array(len);
-    for (let i = 0; i < len; i++) {
-      clone[i] = deepClone(arr[i]);
-    }
-    return clone as T;
+    return value.map((item: unknown) => deepClone(item)) as T;
   }
-  if (value !== null && typeof value === "object") {
-    const clone: any = {};
-    for (const key of Reflect.ownKeys(value as object)) {
-      const desc = Reflect.getOwnPropertyDescriptor(value as object, key)!;
-      if ("value" in desc) {
-        clone[key] = deepClone(desc.value);
-      } else {
-        Object.defineProperty(clone, key, desc);
-      }
+  const clone: Record<PropertyKey, unknown> = Object.create(Object.getPrototypeOf(value));
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Reflect.getOwnPropertyDescriptor(value, key);
+    if (!desc) continue;
+    if ("value" in desc) {
+      clone[key] = deepClone(desc.value);
+    } else {
+      Object.defineProperty(clone, key, desc);
     }
-    return clone;
   }
-  return value;
+  return clone as T;
 }
+
 /**
- * Create a store modifier that applies changes by mutating a draft proxy.
+ * Create a store modifier that applies changes by mutating a draft.
  *
- * Internally deep-clones the input, wraps it in a mutable store so the
- * modifier can mutate freely, then unwraps the result back to a plain
- * object so the original is never touched.
- *
- * Returns a modifier function suitable for setStore or modifyMutable.
+ * The draft is a mutable copy of the current value; the original is never
+ * touched. The store then reconciles the result into its objects: changed
+ * fields update, deleted keys are removed, unchanged objects keep their proxy.
  *
  * @example
  * setState(produce((draft) => { draft.count += 1; }));
@@ -50,17 +52,21 @@ function deepClone<T>(value: T): T {
 export function produce<T extends object>(
   fn: (state: T) => void,
 ): (state: T) => T {
-  return (state: T) => {
-    const raw = (state as any)[$RAW] ?? state;
-    const draft = createMutable(deepClone(raw));
-    fn(draft as T);
-    return unwrap(draft) as T;
+  const modifier = (state: T): T => {
+    const draft = createMutable(deepClone(unwrapValue(state)));
+    fn(draft);
+    return unwrap(draft);
   };
+  (modifier as Marked)[PRODUCE_MARK] = true;
+  return modifier;
+}
+
+/** Internal: a modifier made by `produce` (its result is reconciled, not assigned). */
+export function isProduceModifier(fn: unknown): boolean {
+  return typeof fn === "function" && (fn as Marked)[PRODUCE_MARK] === true;
 }
 
 // ─── reconcile ─────────────────────────────────────────────
-
-const RECONCILE_MARK = Symbol("sinwan.reconcile");
 
 interface ReconcileOptions {
   key?: string | null;
@@ -72,7 +78,7 @@ interface ReconcileOptions {
  *
  * By default array items are matched by `"id"` when possible.
  * When merge is true updates are pushed deeper; when false non-matching
- * branches are replaced.
+ * branches are replaced and missing keys removed.
  *
  * @example
  * setState(reconcile({ todos: newTodos }));
@@ -82,20 +88,23 @@ export function reconcile<T>(
   value: T,
   options?: ReconcileOptions,
 ): (state: T) => T {
-  const modifier = (state: T): T => {
-    const result = reconcileIntoRaw(
-      state,
+  const modifier = (state: T): T =>
+    reconcileIntoRaw(
+      unwrapValue(state),
       value,
       options == null || options.key === undefined ? "id" : options.key,
       options?.merge ?? false,
-    );
-    return result as T;
-  };
-  (modifier as any)[RECONCILE_MARK] = true;
+    ) as T;
+  (modifier as Marked)[RECONCILE_MARK] = true;
   return modifier;
 }
 
 /** Internal: check if a value is a reconcile modifier. */
 export function isReconcileModifier(fn: unknown): boolean {
-  return typeof fn === "function" && (fn as any)[RECONCILE_MARK] === true;
+  return typeof fn === "function" && (fn as Marked)[RECONCILE_MARK] === true;
+}
+
+/** Internal: a modifier made by `produce` or `reconcile` (no deep sync needed). */
+export function isStoreModifier(fn: unknown): boolean {
+  return isProduceModifier(fn) || isReconcileModifier(fn);
 }

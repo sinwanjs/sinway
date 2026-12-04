@@ -22,6 +22,9 @@ export interface StoreApi<T extends object> {
   name?: string;
 }
 
+/** Type-only key carrying the fields a middleware adds to the handle. */
+declare const EXTENSION: unique symbol;
+
 /**
  * A store middleware. Runs once after the base store is created.
  *
@@ -30,6 +33,7 @@ export interface StoreApi<T extends object> {
  *
  * Parameter is bivariant so factories like `persist()` / `temporal()` that
  * default to `object` remain assignable when composed with a concrete store.
+ * `Ext` names the fields the middleware adds to the handle (type only).
  *
  * @example
  * ```ts
@@ -40,9 +44,16 @@ export interface StoreApi<T extends object> {
  * };
  * ```
  */
-export type StoreMiddleware<T extends object> = {
+export type StoreMiddleware<T extends object, Ext extends object = {}> = {
   bivarianceHack(api: StoreApi<T>): void;
-}["bivarianceHack"];
+}["bivarianceHack"] & {
+  /**
+   * Type only: the fields this middleware adds to the handle (`persist`
+   * adds `{ persist: PersistApi<T> }`), so `createStore`'s third element is
+   * typed with them. Never set at runtime.
+   */
+  readonly [EXTENSION]?: Ext;
+};
 
 /**
  * Callable view of {@link SetStoreFunction} used only inside wrap helpers.
@@ -143,7 +154,7 @@ export function afterGetState<T extends object>(
  */
 export function applyMiddlewares<T extends object>(
   api: StoreApi<T>,
-  middlewares: readonly StoreMiddleware<T>[],
+  middlewares: readonly StoreMiddleware<T, object>[],
 ): StoreApi<T> {
   for (const middleware of middlewares) {
     middleware(api);

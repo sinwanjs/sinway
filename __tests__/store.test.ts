@@ -1087,7 +1087,7 @@ describe("store risk coverage", () => {
     }
   });
 
-  it("does not reactively track Object.keys (structural tracking limitation)", async () => {
+  it("tracks Object.keys: adding and deleting keys reruns readers", async () => {
     const state = createMutable<{ stable: number; optional?: number }>({
       stable: 1,
     });
@@ -1099,16 +1099,16 @@ describe("store risk coverage", () => {
     try {
       state.optional = 2;
       await nextTick();
-      // Object.keys is not tracked — effect does not re-run on key changes.
-      expect(keys).toEqual([["stable"]]);
-      // Reading keys manually reflects the current state.
-      expect(Object.keys(state)).toEqual(["stable", "optional"]);
+      state.optional = 3; // same keys: no rerun
+      await nextTick();
+      delete state.optional;
+      await nextTick();
+      expect(keys).toEqual([["stable"], ["stable", "optional"], ["stable"]]);
     } finally {
       dispose();
     }
   });
-
-  it("does not reactively track the in operator (structural tracking limitation)", async () => {
+  it("tracks the in operator", async () => {
     const state = createMutable<{ value?: number }>({});
     const present: boolean[] = [];
     const dispose = effect(() => {
@@ -1116,18 +1116,14 @@ describe("store risk coverage", () => {
     });
 
     try {
-      // The in operator is not tracked — effect does not re-run.
-      state.value = undefined;
+      state.value = undefined; // a new key, even with an undefined value
       await nextTick();
-      expect(present).toEqual([false]);
-      // Manual check reflects the current state.
-      expect("value" in state).toBe(true);
+      expect(present).toEqual([false, true]);
     } finally {
       dispose();
     }
   });
-
-  it("does not notify length subscribers when an index extends the array (limitation)", async () => {
+  it("notifies length subscribers when an index write extends the array", async () => {
     const state = createMutable({ items: [10] });
     const lengths: number[] = [];
     const dispose = effect(() => {
@@ -1135,17 +1131,17 @@ describe("store risk coverage", () => {
     });
 
     try {
+      state.items[state.items.length] = 20;
+      await nextTick();
       state.items[3] = 40;
       await nextTick();
-      // Direct index assignment does not notify length subscribers.
-      expect(unwrap(state.items).length).toBe(4);
-      expect(lengths).toEqual([1]);
+      expect(lengths).toEqual([1, 2, 4]);
+      expect(JSON.stringify(state.items)).toBe("[10,20,null,40]");
     } finally {
       dispose();
     }
   });
-
-  it("does not notify index subscribers when array length is truncated (limitation)", async () => {
+  it("notifies index subscribers when the array length is truncated", async () => {
     const state = createMutable({ items: [10, 20, 30] });
     const values: (number | undefined)[] = [];
     const dispose = effect(() => {
@@ -1155,14 +1151,12 @@ describe("store risk coverage", () => {
     try {
       state.items.length = 1;
       await nextTick();
-      // Length truncation does not notify index subscribers.
-      expect(unwrap(state.items)[2]).toBeUndefined();
-      expect(values).toStrictEqual([30]);
+      expect(values).toStrictEqual([30, undefined]);
+      expect(state.items[2]).toBeUndefined();
     } finally {
       dispose();
     }
   });
-
   it("notifies removed index subscribers when pop shrinks an array", async () => {
     const state = createMutable({ items: [10, 20] });
     const values: (number | undefined)[] = [];
@@ -1228,7 +1222,7 @@ describe("store risk coverage", () => {
     }
   });
 
-  it("does not preserve nested proxy identity when assigning the same proxy back (limitation)", async () => {
+  it("keeps nested proxy identity: assigning the same proxy back changes nothing", async () => {
     const state = createMutable({ nested: { value: 1 } });
     const nested = state.nested;
     const snapshots: { value: number }[] = [];
@@ -1239,16 +1233,12 @@ describe("store risk coverage", () => {
     try {
       state.nested = nested;
       await nextTick();
-      // Assigning the same proxy back unwraps and re-wraps, creating a new
-      // proxy and triggering an extra effect run. This is a known limitation.
-      expect(snapshots).toHaveLength(2);
-      // The underlying raw data is the same.
-      expect(unwrap(state.nested)).toBe(unwrap(nested));
+      expect(snapshots).toHaveLength(1);
+      expect(state.nested).toBe(nested);
     } finally {
       dispose();
     }
   });
-
   it("uses Object.is for NaN and signed-zero updates", async () => {
     const state = createMutable({ value: NaN });
     const values: number[] = [];
@@ -1379,7 +1369,7 @@ describe("store risk coverage", () => {
     }
   });
 
-  it("preserves raw item identity after keyed reconcile reordering (limitation: property subscribers see index signals)", async () => {
+  it("keeps item proxies and their subscribers after a keyed reconcile reorder", async () => {
     const [state, setState] = createStore({
       items: [
         { id: 1, name: "first" },
@@ -1401,32 +1391,23 @@ describe("store risk coverage", () => {
         ]),
       );
       await nextTick();
-      // The raw item is preserved at the new index.
-      expect(unwrap(state.items[0])).toBe(unwrap(second));
-      // However, the captured proxy's property subscribers are not
-      // notified because index signals are re-wrapped after reorder.
-      // This is a known limitation of position-based signal tracking.
-      expect(names).toEqual(["second"]);
+      expect(state.items[0]).toBe(second);
+      expect(names).toEqual(["second", "updated"]);
     } finally {
       dispose();
     }
   });
-
-  it("shares mutability when wrapping an existing mutable store in createStore (limitation)", () => {
+  it("mutability belongs to the proxy: createStore over a mutable store stays read-only", () => {
     const mutable = createMutable({ nested: { value: 1 } });
     const nested = mutable.nested;
     const [readonly] = createStore(mutable);
 
-    // createStore reuses the same raw object, so mutability is shared.
-    // The top-level proxy is read-only, but nested proxies inherit the
-    // raw object's mutability flag. This is a known limitation.
     expect(() => Reflect.set(readonly, "nested", { value: 2 })).toThrow(
       "Store is read-only",
     );
-    // Nested data remains writable because mutability is per-raw-object.
-    expect(() => Reflect.set(readonly.nested, "value", 2)).not.toThrow();
-    expect(nested.value).toBe(2);
-    // Changes through the mutable proxy are visible in the readonly proxy.
+    // Nested proxies of the read-only store are read-only too.
+    expect(() => Reflect.set(readonly.nested, "value", 2)).toThrow("Store is read-only");
+    // Both share the same data and signals.
     nested.value = 3;
     expect(mutable.nested.value).toBe(3);
     expect(readonly.nested.value).toBe(3);
@@ -1445,19 +1426,15 @@ describe("createStore setter full-replace paths", () => {
     expect((state as any)[1]).toBe(5);
   });
 
-  it("replaces object store keys when function returns an array", async () => {
-    // When raw is a non-array object and result is an array,
-    // the else branch (lines 113, 120-126) deletes all old keys
-    // and copies the array's own keys onto the raw object
-    const [state, setState] = createStore({ a: 1, b: 2 });
-    setState(() => [10, 20] as any);
-    await nextTick();
-    expect((state as any).a).toBeUndefined();
-    expect((state as any).b).toBeUndefined();
-    expect((state as any)[0]).toBe(10);
-    expect((state as any)[1]).toBe(20);
+  it("throws when the updater of an object store returns an array", () => {
+    const [, setState] = createStore<{ a?: number; b?: number }>({ a: 1, b: 2 });
+    expect(() => setState(() => [10, 20] as never)).toThrow("setStore updater must return an object.");
   });
 
+  it("throws when the updater of an array store returns a non-array", () => {
+    const [, setState] = createStore<number[]>([1]);
+    expect(() => setState(() => ({ a: 1 }) as never)).toThrow("must return an array");
+  });
   it("throws when function returns a primitive (Reflect.ownKeys on primitive)", () => {
     const [_, setState] = createStore({ a: 1 });
     expect(() => setState(() => "string" as any)).toThrow();

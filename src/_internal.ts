@@ -1,8 +1,11 @@
 /**
  * Sinway — Internal reactive proxy machinery
  *
- * Provides property-level reactive proxies backed by signals.
- * Each property on a store target gets a Signal that tracks reads/writes.
+ * Every plain object or array in a store has one signal per property read so
+ * far. Signals hold **raw** values; the proxy wraps objects when it returns
+ * them, from a per-object cache, so the same object always gets the same
+ * proxy (per mutability). Writes update the signals of the objects they
+ * change (write-time), never a sweep from the root.
  */
 
 import { signal, batch, type Signal } from "sinwan/reactivity";
@@ -12,43 +15,37 @@ import { signal, batch, type Signal } from "sinwan/reactivity";
 export const $RAW = Symbol("sinway.store.raw");
 export const $PROXY = Symbol("sinway.store.proxy");
 export const $IS_MUTABLE = Symbol("sinway.store.is_mutable");
+/** Signal key for an object's own keys (`Object.keys`, `in`, `for…in`). */
+const $KEYS = Symbol("sinway.store.keys");
 
 // ─── Types ─────────────────────────────────────────────────
 
 export type StoreNode = object;
+type RawNode = Record<PropertyKey, unknown>;
 
 // ─── Helpers ───────────────────────────────────────────────
 
-export function isWrappable(obj: unknown): obj is object {
-  if (obj == null || typeof obj !== "object") return false;
-  if (
-    obj instanceof Date ||
-    obj instanceof RegExp ||
-    obj instanceof Error ||
-    obj instanceof Map ||
-    obj instanceof Set ||
-    obj instanceof WeakMap ||
-    obj instanceof WeakSet ||
-    obj instanceof Promise ||
-    obj instanceof ArrayBuffer
-  ) {
-    return false;
-  }
-  return true;
+/**
+ * Only arrays and plain objects (prototype `Object.prototype`, `null`, or a
+ * plain object of another realm) become store nodes. Class instances and
+ * built-ins (`Date`, `Map`, `URL`, typed arrays, `File`) are stored as is.
+ */
+export function isWrappable(value: unknown): value is object {
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return true;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === null || Object.getPrototypeOf(proto) === null;
 }
 
-/** WeakMap: raw object → property key → Signal */
-const propertySignals = new WeakMap<
-  object,
-  Map<PropertyKey, Signal<unknown>>
->();
+/** WeakMap: raw object → property key → Signal of the raw value. */
+const propertySignals = new WeakMap<object, Map<PropertyKey, Signal<unknown>>>();
+/** The key list last published by an object's `$KEYS` signal. */
+const keySnapshots = new WeakMap<object, readonly PropertyKey[]>();
+/** One proxy per raw object and mutability. */
+const readonlyProxies = new WeakMap<object, object>();
+const mutableProxies = new WeakMap<object, object>();
 
-/** WeakMap: raw object → isMutable flag (propagates to children) */
-const storeMutability = new WeakMap<object, boolean>();
-
-export function ensureSignals(
-  target: object,
-): Map<PropertyKey, Signal<unknown>> {
+export function ensureSignals(target: object): Map<PropertyKey, Signal<unknown>> {
   let sigs = propertySignals.get(target);
   if (!sigs) {
     sigs = new Map();
@@ -57,65 +54,153 @@ export function ensureSignals(
   return sigs;
 }
 
+function isStoreProxy(value: object): boolean {
+  return (value as RawNode)[$PROXY] === value;
+}
+
+/** Read a property's raw value, tracked (creates its signal on first read). */
 export function readProp(target: object, key: PropertyKey): unknown {
   const sigs = ensureSignals(target);
   let sig = sigs.get(key);
   if (!sig) {
-    const rawValue = Reflect.get(target, key);
-    sig = signal(wrapValue(rawValue, storeMutability.get(target) ?? false));
+    sig = signal(Reflect.get(target, key));
     sigs.set(key, sig);
   }
-  return sig.value; // .value calls track()
+  return sig.value;
 }
 
-export function writeProp(
-  target: object,
-  key: PropertyKey,
-  value: unknown,
-): void {
-  const rawValue = unwrapValue(value);
-  Reflect.set(target, key, rawValue);
-
-  const sigs = ensureSignals(target);
-  let sig = sigs.get(key);
-  const wrapped = wrapValue(rawValue, storeMutability.get(target) ?? false);
-  if (sig) {
-    sig.value = wrapped; // .value setter calls trigger() if changed
-  } else {
-    sig = signal(wrapped);
-    sigs.set(key, sig);
+function sameKeys(a: readonly PropertyKey[], b: readonly PropertyKey[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
   }
+  return true;
+}
+
+/** Subscribe to an object's own keys. */
+function trackKeys(target: object): void {
+  const sigs = ensureSignals(target);
+  let sig = sigs.get($KEYS);
+  if (!sig) {
+    sig = signal(0);
+    sigs.set($KEYS, sig);
+    keySnapshots.set(target, Reflect.ownKeys(target));
+  }
+  void sig.value;
+}
+
+/** Notify `$KEYS` readers when the object's own keys changed. */
+function syncKeys(target: object, sigs: Map<PropertyKey, Signal<unknown>>): void {
+  const sig = sigs.get($KEYS);
+  if (!sig) return;
+  const keys = Reflect.ownKeys(target);
+  if (sameKeys(keys, keySnapshots.get(target) ?? [])) return;
+  keySnapshots.set(target, keys);
+  sig.value = (sig.peek() as number) + 1;
+}
+
+function setSignal(sigs: Map<PropertyKey, Signal<unknown>>, key: PropertyKey, value: unknown): void {
+  const sig = sigs.get(key);
+  if (sig) sig.value = value;
+}
+
+function syncIndexRange(
+  target: readonly unknown[],
+  sigs: Map<PropertyKey, Signal<unknown>>,
+  from: number,
+  to: number,
+): void {
+  setSignal(sigs, "length", target.length);
+  for (let i = from; i < to; i++) setSignal(sigs, String(i), target[i]);
+}
+
+/**
+ * After `target[key]` was written (or deleted) on the raw object: update the
+ * key's signal, an array's `length` and the indexes it gained or lost, and the
+ * key list. `prevLength` is the array length before the write.
+ */
+export function afterWrite(target: object, key: PropertyKey, prevLength: number): void {
+  const sigs = propertySignals.get(target);
+  if (!sigs) return;
+  setSignal(sigs, key, Reflect.get(target, key));
+  if (Array.isArray(target) && target.length !== prevLength) {
+    syncIndexRange(target, sigs, Math.min(prevLength, target.length), Math.max(prevLength, target.length));
+  }
+  syncKeys(target, sigs);
+}
+
+export function writeProp(target: object, key: PropertyKey, value: unknown): boolean {
+  const prevLength = Array.isArray(target) ? target.length : 0;
+  if (!Reflect.set(target, key, unwrapValue(value))) return false;
+  afterWrite(target, key, prevLength);
+  return true;
 }
 
 export function deleteProp(target: object, key: PropertyKey): boolean {
-  const result = Reflect.deleteProperty(target, key);
-  const sigs = ensureSignals(target);
-  const sig = sigs.get(key);
-  if (sig) {
-    sig.value = undefined;
-    // Do NOT delete the signal from the map — future writes to this key
-    // must update the same signal so existing subscribers are notified.
-  }
-  return result;
+  if (!Reflect.deleteProperty(target, key)) return false;
+  // The signal stays (set to undefined) so a later write notifies the same readers.
+  afterWrite(target, key, Array.isArray(target) ? target.length : 0);
+  return true;
 }
 
 export function wrapValue<T>(value: T, isMutable = false): T {
-  if (isWrappable(value) && !(value as any)[$PROXY]) {
-    return wrap(value as object, isMutable) as T;
+  if (isWrappable(value) && !isStoreProxy(value)) {
+    return wrap(value, isMutable);
   }
   return value;
 }
 
 export function unwrapValue<T>(value: T): T {
-  if (isWrappable(value) && (value as any)[$RAW]) {
-    return (value as any)[$RAW];
+  if (isWrappable(value) && isStoreProxy(value)) {
+    return (value as RawNode)[$RAW] as T;
   }
   return value;
 }
 
+// ─── Write-time sync ───────────────────────────────────────
+
+/**
+ * Compare every signal of `target` with the raw object and update the ones
+ * that changed (one level, no recursion).
+ */
+function syncNodeShallow(target: object): void {
+  const sigs = propertySignals.get(target);
+  if (!sigs) return;
+  for (const [key, sig] of sigs) {
+    if (key === $KEYS) continue;
+    const current = Reflect.get(target, key);
+    if (!Object.is(sig.peek(), current)) sig.value = current;
+  }
+  syncKeys(target, sigs);
+}
+
+function syncDeep(value: unknown, visited: Set<object>): void {
+  if (!isWrappable(value) || visited.has(value)) return;
+  visited.add(value);
+  syncNodeShallow(value);
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Reflect.getOwnPropertyDescriptor(value, key);
+    if (desc && "value" in desc) syncDeep(desc.value, visited);
+  }
+}
+
+/**
+ * After raw objects were changed directly: update the signals of every object
+ * under the `deep` values (whole subtrees, for changes made by user code on raw
+ * objects) and of `nodes` (objects known to have changed, one level each).
+ * Runs in one `batch`.
+ */
+export function syncStoreFromRaw(deep: Iterable<unknown>, nodes: Iterable<object> = []): void {
+  batch(() => {
+    for (const node of nodes) syncNodeShallow(node);
+    const visited = new Set<object>();
+    for (const value of deep) syncDeep(value, visited);
+  });
+}
+
 // ─── Array mutation interception ───────────────────────────
 
-const MUTATING_ARRAY_METHODS = [
+const MUTATING_ARRAY_METHODS = new Set([
   "push",
   "pop",
   "shift",
@@ -125,132 +210,102 @@ const MUTATING_ARRAY_METHODS = [
   "reverse",
   "fill",
   "copyWithin",
-];
+]);
 
-function createArrayMethod(target: any[], methodName: string): Function {
-  const original = (Array.prototype as any)[methodName];
-  const isMutable = storeMutability.get(target) ?? false;
-  return function (this: any, ...args: any[]) {
-    return batch(() => {
-      const result = original.apply(target, args);
+/** `push`/`pop` only change the tail; the others may move every index. */
+const TAIL_METHODS = new Set(["push", "pop"]);
 
-      const node = ensureSignals(target);
-      const newLength = target.length;
-
-      // Update / create signals for all current indices
-      for (let i = 0; i < newLength; i++) {
-        const key = String(i);
-        let sig = node.get(key);
-        const wrapped = wrapValue(target[i], isMutable);
-        if (sig) {
-          sig.value = wrapped;
-        } else {
-          sig = signal(wrapped);
-          node.set(key, sig);
-        }
+function createArrayMethod(target: unknown[], methodName: string, proxy: object): (...args: unknown[]) => unknown {
+  const original = Reflect.get(Array.prototype, methodName) as (...args: unknown[]) => unknown;
+  return (...args: unknown[]): unknown =>
+    batch(() => {
+      const prevLength = target.length;
+      const result = original.apply(target, args.map(unwrapValue));
+      const sigs = propertySignals.get(target);
+      if (sigs) {
+        const all = !TAIL_METHODS.has(methodName);
+        syncIndexRange(
+          target,
+          sigs,
+          all ? 0 : Math.min(prevLength, target.length),
+          Math.max(prevLength, target.length),
+        );
+        syncKeys(target, sigs);
       }
-
-      // Notify subscribers of removed indices, but keep the signals
-      // so future writes to the same index update the same signal.
-      for (const key of node.keys()) {
-        if (
-          typeof key === "string" &&
-          /^\d+$/.test(key) &&
-          parseInt(key, 10) >= newLength
-        ) {
-          const sig = node.get(key);
-          if (sig) sig.value = undefined;
-        }
-      }
-
-      // Update length signal
-      let lenSig = node.get("length");
-      if (lenSig) {
-        lenSig.value = newLength;
-      } else {
-        node.set("length", signal(newLength));
-      }
-
-      return result;
+      // `sort`, `reverse`, `fill`, `copyWithin` return the array: give back the proxy.
+      return result === target ? proxy : result;
     });
-  };
 }
 
 // ─── Proxy factory ─────────────────────────────────────────
 
 export function wrap<T extends object>(target: T, isMutable = false): T {
-  if (!isWrappable(target)) return target;
-  if ((target as any)[$PROXY]) return (target as any)[$PROXY];
+  if (!isWrappable(target) || isStoreProxy(target)) return target;
+  const cache = isMutable ? mutableProxies : readonlyProxies;
+  const cached = cache.get(target);
+  if (cached) return cached as T;
 
-  storeMutability.set(target, isMutable);
-
-  const proxy = new Proxy(target, {
+  const proxy: T = new Proxy(target, {
     get(t, key, receiver) {
       if (key === $PROXY) return proxy;
       if (key === $RAW) return t;
       if (key === $IS_MUTABLE) return isMutable;
 
-      // Handle getter descriptors natively so `this` binds to the proxy
       const desc = Reflect.getOwnPropertyDescriptor(t, key);
-      if (desc && "get" in desc && desc.get) {
-        return desc.get.call(receiver);
+      if (desc) {
+        // Getters run with the proxy as `this`, so what they read is tracked.
+        if (!("value" in desc)) return desc.get ? desc.get.call(receiver) : undefined;
+        // A frozen property must be returned as is (Proxy invariant); it never changes.
+        if (!desc.configurable && !desc.writable) return desc.value;
       }
 
-      // Intercept mutating array methods on mutable stores
-      if (
-        isMutable &&
-        Array.isArray(t) &&
-        typeof key === "string" &&
-        MUTATING_ARRAY_METHODS.includes(key)
-      ) {
-        return createArrayMethod(t, key);
+      // Mutating array methods on mutable stores run in one batch.
+      if (isMutable && Array.isArray(t) && typeof key === "string" && MUTATING_ARRAY_METHODS.has(key)) {
+        return createArrayMethod(t, key, proxy);
       }
 
-      // Inherited members (`Array.prototype.find`, `Symbol.iterator`,
-      // `Object.prototype.toString`) are not state: return them untracked.
-      // Tracking them gave each one a signal that `syncNode` then treated as a
-      // deleted own key and set to `undefined` on the next write. Methods still
-      // run with the proxy as `this`, so the elements they read stay tracked.
+      // Inherited members (`Array.prototype.find`, `Symbol.iterator`) are not
+      // state: return them untracked. Methods run with the proxy as `this`, so
+      // the elements they read stay tracked.
       if (desc === undefined && key in t) {
         return Reflect.get(t, key, receiver);
       }
 
-      return readProp(t, key);
+      return wrapValue(readProp(t, key), isMutable);
     },
 
     set(t, key, value, receiver) {
       if (!isMutable) {
-        throw new Error(
-          "Store is read-only. Use setStore() or createMutable().",
-        );
+        throw new Error("Store is read-only. Use setStore() or createMutable().");
       }
 
       const desc = Reflect.getOwnPropertyDescriptor(t, key);
-      if (desc && "set" in desc && desc.set) {
+      if (desc && !("value" in desc)) {
+        // An accessor: its setter writes through the proxy (`this`), so the
+        // fields it changes notify their readers.
+        if (!desc.set) return false;
         desc.set.call(receiver, value);
-        // After setter runs, update signal with the getter's new return value
-        const newValue = desc.get ? desc.get.call(receiver) : value;
-        writeProp(t, key, newValue);
         return true;
       }
 
-      writeProp(t, key, value);
-      return true;
+      return batch(() => writeProp(t, key, value));
     },
 
     deleteProperty(t, key) {
       if (!isMutable) {
         throw new Error("Store is read-only.");
       }
-      return deleteProp(t, key);
+      return batch(() => deleteProp(t, key));
     },
 
     has(t, key) {
       if (key === $PROXY || key === $RAW || key === $IS_MUTABLE) return true;
+      trackKeys(t);
       return Reflect.has(t, key);
     },
 
     ownKeys(t) {
+      trackKeys(t);
       return Reflect.ownKeys(t);
     },
 
@@ -259,103 +314,60 @@ export function wrap<T extends object>(target: T, isMutable = false): T {
     },
   });
 
-  return proxy as T;
-}
-
-// ─── Signal sync after raw mutation ────────────────────────
-
-/**
- * After the raw backing object has been mutated directly (e.g. by setStore
- * or modifyMutable), re-scan the object tree and update any signals whose
- * underlying value changed.
- *
- * This is run inside batch() so multiple updates trigger effects once.
- */
-export function syncStoreFromRaw(root: unknown): void {
-  batch(() => {
-    syncNode(root);
-  });
-}
-
-function syncNode(target: unknown): void {
-  if (!isWrappable(target)) return;
-
-  const sigs = propertySignals.get(target);
-  if (!sigs) return;
-
-  const keys = Reflect.ownKeys(target);
-  const isMutable = storeMutability.get(target as object) ?? false;
-
-  // Update existing signals
-  for (const [key, sig] of sigs) {
-    if (!keys.includes(key as string | symbol)) {
-      // Property was deleted — notify subscribers with undefined.
-      // Keep the signal so future writes notify the same subscribers.
-      if (sig.peek() !== undefined) {
-        sig.value = undefined;
-      }
-      continue;
-    }
-
-    const currentRaw = Reflect.get(target, key);
-    const currentWrapped = sig.peek();
-
-    if (isWrappable(currentRaw)) {
-      if (
-        isWrappable(currentWrapped) &&
-        (currentWrapped as any)[$RAW] === currentRaw
-      ) {
-        // Same underlying object — just sync children
-        syncNode(currentRaw);
-      } else {
-        // Replaced with a different object — re-wrap
-        sig.value = wrapValue(currentRaw, isMutable);
-      }
-    } else {
-      if (!Object.is(currentRaw, currentWrapped)) {
-        sig.value = currentRaw;
-      }
-    }
-  }
-
-  // Add signals for brand-new properties
-  for (const key of keys) {
-    if (!sigs.has(key)) {
-      const rawValue = Reflect.get(target, key);
-      sigs.set(key, signal(wrapValue(rawValue, isMutable)));
-    }
-  }
+  cache.set(target, proxy);
+  return proxy;
 }
 
 // ─── Reconcile helper (mutates raw in place) ─────────────
 
+/** Objects changed by the running `reconcileIntoRaw` calls (see `collectTouched`). */
+let touched: Set<object> | null = null;
+
+/**
+ * Run `fn` and return the raw objects that `reconcileIntoRaw` changed during
+ * it, so the caller can update their signals.
+ */
+export function collectTouched<T>(fn: () => T): [T, Set<object>] {
+  const outer = touched;
+  const nodes = new Set<object>();
+  touched = nodes;
+  try {
+    return [fn(), nodes];
+  } finally {
+    touched = outer;
+    if (outer) for (const node of nodes) outer.add(node);
+  }
+}
+
 /**
  * Deeply reconcile `source` into `target`, mutating `target` in place.
- * Returns `target`.
+ * Returns `target`, or `source` when either side is not a plain object/array.
  */
 export function reconcileIntoRaw(
-  target: any,
-  source: any,
+  target: unknown,
+  source: unknown,
   keyProp: string | null,
   merge: boolean,
-): any {
-  if (!isWrappable(target) || !isWrappable(source)) {
-    return source;
+): unknown {
+  const from = unwrapValue(source);
+  if (!isWrappable(target) || !isWrappable(from)) {
+    return from;
   }
-
-  if (Array.isArray(target) && Array.isArray(source)) {
-    return reconcileArrays(target, source, keyProp, merge);
+  // The same object: nothing to write.
+  if (target === from) return target;
+  touched?.add(target);
+  if (Array.isArray(target) && Array.isArray(from)) {
+    return reconcileArrays(target, from, keyProp, merge);
   }
-
-  return reconcileObjects(target, source, keyProp, merge);
+  return reconcileObjects(target as RawNode, from as RawNode, keyProp, merge);
 }
 
 function reconcileObjects(
-  target: any,
-  source: any,
+  target: RawNode,
+  source: RawNode,
   keyProp: string | null,
   merge: boolean,
-): any {
+): RawNode {
   const sourceKeys = Reflect.ownKeys(source);
 
   for (const k of sourceKeys) {
@@ -363,14 +375,15 @@ function reconcileObjects(
     if (k in target && isWrappable(target[k]) && isWrappable(sourceVal)) {
       target[k] = reconcileIntoRaw(target[k], sourceVal, keyProp, merge);
     } else {
-      target[k] = sourceVal;
+      target[k] = unwrapValue(sourceVal);
     }
   }
 
   // Remove keys not present in source (unless merging)
   if (!merge) {
+    const kept = new Set(sourceKeys);
     for (const k of Reflect.ownKeys(target)) {
-      if (!sourceKeys.includes(k)) {
+      if (!kept.has(k)) {
         delete target[k];
       }
     }
@@ -380,33 +393,31 @@ function reconcileObjects(
 }
 
 function reconcileArrays(
-  target: any[],
-  source: any[],
+  target: unknown[],
+  source: unknown[],
   keyProp: string | null,
   merge: boolean,
-): any[] {
+): unknown[] {
   if (keyProp) {
     // Key-based matching
     const targetMap = new Map<unknown, number>();
     for (let i = 0; i < target.length; i++) {
       const item = target[i];
       if (isWrappable(item) && keyProp in item) {
-        targetMap.set((item as any)[keyProp], i);
+        targetMap.set(Reflect.get(item, keyProp), i);
       }
     }
 
-    const newArray: any[] = [];
+    const newArray: unknown[] = [];
     const used = new Set<number>();
 
-    for (const srcItem of source) {
+    for (const sourceItem of source) {
+      const srcItem = unwrapValue(sourceItem);
       if (isWrappable(srcItem) && keyProp in srcItem) {
-        const srcKey = (srcItem as any)[keyProp];
-        const tIdx = targetMap.get(srcKey);
+        const tIdx = targetMap.get(Reflect.get(srcItem, keyProp));
         if (tIdx !== undefined && !used.has(tIdx)) {
           used.add(tIdx);
-          newArray.push(
-            reconcileIntoRaw(target[tIdx], srcItem, keyProp, merge),
-          );
+          newArray.push(reconcileIntoRaw(target[tIdx], srcItem, keyProp, merge));
         } else {
           newArray.push(srcItem);
         }
@@ -426,7 +437,7 @@ function reconcileArrays(
       if (i < source.length && i < target.length) {
         target[i] = reconcileIntoRaw(target[i], source[i], keyProp, merge);
       } else if (i < source.length) {
-        target.push(source[i]);
+        target.push(unwrapValue(source[i]));
       } else {
         target.pop();
         i--; // adjust because length shrank

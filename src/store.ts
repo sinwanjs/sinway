@@ -9,16 +9,20 @@
 import { batch } from "sinwan/reactivity";
 import {
   $RAW,
-  wrap,
-  syncStoreFromRaw,
-  reconcileIntoRaw,
+  afterWrite,
+  collectTouched,
   isWrappable,
+  reconcileIntoRaw,
+  syncStoreFromRaw,
+  unwrapValue,
+  wrap,
 } from "./_internal.ts";
 import {
   applyMiddlewares,
   type StoreApi,
   type StoreMiddleware,
 } from "./middleware.ts";
+import { isProduceModifier, isStoreModifier } from "./modifiers.ts";
 
 export type { StoreApi, StoreMiddleware } from "./middleware.ts";
 export {
@@ -100,8 +104,18 @@ export type CreateStoreOptions = {
   name?: string;
 };
 
-/** Prevent middleware args from widening `T` inferred from initial state (TS 5.4+). */
+/** Keep middleware arguments from widening `T` inferred from the initial state. */
 type NoInferStore<T> = [T][T extends unknown ? 0 : never];
+
+/** A middleware position of `createStore`: it adds the fields `E` to the handle. */
+type Mw<T extends object, E extends object> = StoreMiddleware<NoInferStore<T>, E>;
+
+/** `createStore`'s tuple: the handle carries the fields the middlewares add. */
+export type StoreTuple<T extends object, Ext extends object = {}> = [
+  Store<T>,
+  SetStoreFunction<T>,
+  StoreApi<T> & Ext,
+];
 
 // ─── Implementation ──────────────────────────────────────
 
@@ -112,81 +126,81 @@ type NoInferStore<T> = [T][T extends unknown ? 0 : never];
  * Property reads track at the property level (fine-grained).
  *
  * Pass {@link StoreMiddleware} functions after the initial state (and optional
- * `{ name }`) to compose behavior — same idea as Zustand middlewares:
+ * `{ name }`) to compose behavior — same idea as Zustand middlewares. The
+ * fields they add (`api.persist`, `api.temporal`) are typed on the third
+ * element (for the first six middlewares).
  *
  * @example
  * ```ts
  * const [state, setState, api] = createStore(
  *   { count: 0 },
  *   persist({ name: "counter" }),
- *   logger(),
+ *   temporal(),
  * );
+ * api.temporal.undo();
  * ```
  */
-export function createStore<T extends object = {}>(
+export function createStore<
+  T extends object = {},
+  E1 extends object = {},
+  E2 extends object = {},
+  E3 extends object = {},
+  E4 extends object = {},
+  E5 extends object = {},
+  E6 extends object = {},
+>(
   store?: T | Store<T>,
-  options?: CreateStoreOptions,
-  ...middlewares: StoreMiddleware<NoInferStore<T>>[]
-): [Store<T>, SetStoreFunction<T>, StoreApi<T>];
-export function createStore<T extends object = {}>(
+  m1?: Mw<T, E1>,
+  m2?: Mw<T, E2>,
+  m3?: Mw<T, E3>,
+  m4?: Mw<T, E4>,
+  m5?: Mw<T, E5>,
+  m6?: Mw<T, E6>,
+  ...more: Mw<T, object>[]
+): StoreTuple<T, E1 & E2 & E3 & E4 & E5 & E6>;
+export function createStore<
+  T extends object = {},
+  E1 extends object = {},
+  E2 extends object = {},
+  E3 extends object = {},
+  E4 extends object = {},
+  E5 extends object = {},
+  E6 extends object = {},
+>(
   store: T | Store<T> | undefined,
-  middleware: StoreMiddleware<NoInferStore<T>>,
-  ...middlewares: StoreMiddleware<NoInferStore<T>>[]
-): [Store<T>, SetStoreFunction<T>, StoreApi<T>];
+  options: CreateStoreOptions,
+  m1?: Mw<T, E1>,
+  m2?: Mw<T, E2>,
+  m3?: Mw<T, E3>,
+  m4?: Mw<T, E4>,
+  m5?: Mw<T, E5>,
+  m6?: Mw<T, E6>,
+  ...more: Mw<T, object>[]
+): StoreTuple<T, E1 & E2 & E3 & E4 & E5 & E6>;
 export function createStore<T extends object = {}>(
   store?: T | Store<T>,
-  optionsOrMiddleware?: CreateStoreOptions | StoreMiddleware<T>,
-  ...rest: StoreMiddleware<T>[]
-): [Store<T>, SetStoreFunction<T>, StoreApi<T>] {
+  ...args: (CreateStoreOptions | StoreMiddleware<T, object> | undefined)[]
+): StoreTuple<T> {
   let name: string | undefined;
-  const middlewares: StoreMiddleware<T>[] = [];
-
-  if (isStoreMiddleware<T>(optionsOrMiddleware)) {
-    middlewares.push(optionsOrMiddleware, ...rest);
-  } else {
-    name = optionsOrMiddleware?.name;
-    middlewares.push(...rest);
+  const middlewares: StoreMiddleware<T, object>[] = [];
+  for (const [index, arg] of args.entries()) {
+    if (isStoreMiddleware(arg)) middlewares.push(arg);
+    else if (index === 0 && arg) name = arg.name;
   }
 
-  const raw: T =
-    store != null ? readInitialRaw(store) : ({} as T);
+  const raw: T = store != null ? readInitialRaw(store) : ({} as T);
   const proxy = wrap(raw, false) as Store<T>;
 
-  function setStore(...args: unknown[]): void {
-    if (args.length === 1) {
-      const arg = args[0];
-
+  function setStore(...setArgs: unknown[]): void {
+    if (setArgs.length === 1) {
+      const arg = setArgs[0];
       if (typeof arg === "function") {
-        const result = (arg as (prev: T) => T | Partial<T>)(raw);
+        setWithFunction(raw, arg as (prev: T) => unknown);
+      } else if (arg !== null && typeof arg === "object") {
+        // Deep merge, arrays matched by `id`.
         batch(() => {
-          if (isWrappable(result) && !Array.isArray(result)) {
-            for (const key of Reflect.ownKeys(result)) {
-              Reflect.set(raw as object, key, Reflect.get(result as object, key));
-            }
-          } else {
-            if (Array.isArray(raw)) {
-              (raw as unknown[]).length = 0;
-              for (const item of result as unknown[]) {
-                (raw as unknown[]).push(item);
-              }
-            } else {
-              for (const key of Reflect.ownKeys(raw as object)) {
-                delete (raw as Record<PropertyKey, unknown>)[key];
-              }
-              for (const key of Reflect.ownKeys(result as object)) {
-                (raw as Record<PropertyKey, unknown>)[key] = Reflect.get(
-                  result as object,
-                  key,
-                );
-              }
-            }
-          }
-          syncStoreFromRaw(raw);
-        });
-      } else if (isWrappable(arg)) {
-        batch(() => {
-          reconcileIntoRaw(raw, arg, "id", true);
-          syncStoreFromRaw(raw);
+          const [, nodes] = collectTouched(() => reconcileIntoRaw(raw, arg, "id", true));
+          syncStoreFromRaw([], nodes);
         });
       } else {
         throw new Error(
@@ -194,10 +208,13 @@ export function createStore<T extends object = {}>(
         );
       }
     } else {
-      const path = args.slice(0, -1);
-      const value = args[args.length - 1];
-      setPath(raw, path as PropertyKey[], value);
-      syncStoreFromRaw(raw);
+      const path = setArgs.slice(0, -1) as PropertyKey[];
+      const value = setArgs[setArgs.length - 1];
+      batch(() => {
+        const deep: unknown[] = [];
+        const [, nodes] = collectTouched(() => setPath(raw, path, value, deep));
+        syncStoreFromRaw(deep, nodes);
+      });
     }
   }
 
@@ -213,43 +230,84 @@ export function createStore<T extends object = {}>(
   return [api.store, api.setStore, api];
 }
 
-// ─── Path navigation ───────────────────────────────────────
+// ─── Writes ────────────────────────────────────────────────
+
+/** Write `node[key]` on a raw object and update its readers. */
+function assign(node: object, key: PropertyKey, value: unknown): void {
+  const prevLength = Array.isArray(node) ? node.length : 0;
+  Reflect.set(node, key, value);
+  afterWrite(node, key, prevLength);
+}
+
+/** Top-level `setStore(fn)`: `produce` is reconciled, other results merged shallowly. */
+function setWithFunction<T extends object>(raw: T, fn: (prev: T) => unknown): void {
+  batch(() => {
+    const [, nodes] = collectTouched(() => {
+      const result = fn(raw);
+      if (isProduceModifier(fn)) {
+        reconcileIntoRaw(raw, result, null, false);
+        return;
+      }
+      if (result === raw) return;
+      if (Array.isArray(raw)) {
+        if (!Array.isArray(result)) {
+          throw new Error("setStore updater of an array store must return an array.");
+        }
+        raw.length = 0;
+        for (const item of result) raw.push(unwrapValue(item));
+      } else {
+        if (result === null || typeof result !== "object" || Array.isArray(result)) {
+          throw new Error("setStore updater must return an object.");
+        }
+        for (const key of Reflect.ownKeys(result)) {
+          Reflect.set(raw, key, unwrapValue(Reflect.get(result, key)));
+        }
+      }
+    });
+    nodes.add(raw);
+    // A plain function may have changed any object under the state.
+    syncStoreFromRaw(isStoreModifier(fn) ? [] : [raw], nodes);
+  });
+}
 
 function isStoreMiddleware<T extends object>(
-  value: CreateStoreOptions | StoreMiddleware<T> | undefined,
-): value is StoreMiddleware<T> {
+  value: CreateStoreOptions | StoreMiddleware<T, object> | undefined,
+): value is StoreMiddleware<T, object> {
   return typeof value === "function";
 }
 
 function readInitialRaw<T extends object>(store: T | Store<T>): T {
-  const candidate = store as T & { [$RAW]?: T };
-  const raw = candidate[$RAW];
-  if (raw !== undefined) return raw;
-  return store as T;
+  const raw: unknown = (store as Record<PropertyKey, unknown>)[$RAW];
+  return raw !== undefined ? (raw as T) : (store as T);
 }
 
-function setPath(target: object, path: PropertyKey[], value: unknown): void {
-  let current: Record<PropertyKey, unknown> = target as Record<
-    PropertyKey,
-    unknown
-  >;
+function setPath(target: object, path: PropertyKey[], value: unknown, deep: unknown[]): void {
+  let current: object = target;
 
   for (let i = 0; i < path.length - 1; i++) {
     const key = path[i];
-    let next = current[key];
-    if (!isWrappable(next)) {
-      current[key] = {};
-      next = current[key];
+    let next: unknown = Reflect.get(current, key);
+    if (next === null || typeof next !== "object") {
+      next = {};
+      assign(current, key, next);
     }
-    current = next as Record<PropertyKey, unknown>;
+    current = unwrapValue(next as object);
   }
 
   const lastKey = path[path.length - 1];
 
   if (typeof value === "function") {
-    const prev = current[lastKey];
-    current[lastKey] = (value as (prev: unknown) => unknown)(prev);
+    const prev: unknown = Reflect.get(current, lastKey);
+    const result: unknown = (value as (prev: unknown) => unknown)(prev);
+    if (isProduceModifier(value) && isWrappable(prev) && isWrappable(result)) {
+      // Keep the current objects: changed fields update, deleted keys go.
+      reconcileIntoRaw(prev, result, null, false);
+      return;
+    }
+    // A plain updater may have changed objects under the old or new value.
+    if (!isStoreModifier(value)) deep.push(prev, result);
+    assign(current, lastKey, unwrapValue(result));
   } else {
-    current[lastKey] = value;
+    assign(current, lastKey, unwrapValue(value));
   }
 }

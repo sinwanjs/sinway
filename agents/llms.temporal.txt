@@ -1,0 +1,109 @@
+# sinway — temporal
+
+> Source: src/temporal.ts · Import: sinway · Types: dist/temporal.d.ts
+
+## Purpose
+
+Undo and redo for a `createStore` store. `mode: "patches"` (default) keeps local history as patches; `mode: "ot"` records json0 operations, sends each local change through `onOp`, applies remote changes with `receiveRemote`, and keeps undo correct when other clients edit the same document (collaborative undo).
+
+## API
+
+### `temporal<T>(options?: TemporalOptions<T>): StoreMiddleware<T>`
+
+Pass it to `createStore(initial, temporal())`. It adds `api.temporal` (`TemporalApi<T>`, typed on the handle; `partialize` and `equality` receive the state type). Every write through `setState` becomes one history entry when the tracked state changed.
+
+`TemporalOptions<T>`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"patches"` | `"patches"` or `"ot"`. |
+| `limit` | `100` | Entries kept; the oldest are dropped. |
+| `partialize` | the whole state | `(state) => slice` to track: an object with some of the state's top-level keys (store objects are fine, the result is copied as JSON). Undo throws `partialize must return an object of state keys` for anything else. |
+| `equality` | `JSON.stringify` comparison | Skip recording when `before` and `after` are equal. |
+| `clientId` | random `c_…` | This client's id (`"ot"`). |
+| `onOp` | — | `(event: OtOpEvent) => void`, called after each local edit, undo and redo (`"ot"`): send it to the server. |
+
+`TemporalApi<T>`:
+
+- `undo()`, `redo()`, `canUndo()`, `canRedo()`, `clear()` (also drops pending ops).
+- `pause()` / `resume()`: writes while paused are not recorded.
+- `beginTransaction()` / `endTransaction()`: the writes between them become one entry (nesting counts).
+- `getPast()`, `getFuture()`: `readonly HistoryEntry[]` (live arrays, oldest first).
+- `options`, `getClientId()`.
+- `"ot"` only: `receiveRemote(op, meta?)` applies a remote op (`meta.id` equal to a pending local op's id acknowledges it instead); `ack(id)` drops a pending op; `getPending()` lists local ops not acknowledged yet. In `"patches"` mode `receiveRemote` and `ack` throw, `getPending()` is `[]`.
+
+Types: `HistoryEntry` (`{ patches, inversePatches, op?, inverseOp?, id?, clientId? }`; `"ot"` entries have empty patch lists and the ops), `OtOpEvent` (`{ id, clientId, op, kind: "edit" | "undo" | "redo" }`), `TemporalStoreApi<T>` (`StoreApi<T> & { temporal: TemporalApi<T> }`).
+
+## How it works
+
+- Each write: `partialize(getState())` before and after; if they differ, `diff` (llms.patch.txt) or `diffJson0` (llms.ot.txt) records forward and inverse changes; the future is cleared.
+- Undo/redo compute the next slice (`applyPatches` / `applyJson0`) and write it with `reconcile` while recording is paused (a `pause()` made before stays): keys of the slice are reconciled (keys removed inside them go, items matched by `id` keep their objects), keys the slice lost are deleted, keys outside the slice are left alone.
+- `"ot"`: undo entries are inverse ops that are transformed against every remote op, so an undo after someone else's edit only reverts your change. Undo and redo are sent through `onOp` as new ops (`kind: "undo"`/`"redo"`). `receiveRemote` transforms the remote op and the pending local ops past each other, pairwise, applies the result, then transforms the stacks. An edit undone before its echo stays pending (it was sent); its echo acknowledges it. The protocol expects a server that orders ops, transforms late ones, and echoes each op to every client with its `id` (the echo is the acknowledgment).
+
+## Examples
+
+```ts
+// any environment (Bun): local undo/redo with a transaction
+import { createStore, temporal } from "sinway";
+
+type Doc = { title: string; tags: string[] };
+const initial: Doc = { title: "draft", tags: [] };
+const [doc, setDoc, api] = createStore(initial, temporal({ limit: 50 }));
+const history = api.temporal;
+
+setDoc("title", "Draft 1");
+history.beginTransaction(); // two writes, one undo step
+setDoc("tags", ["a"]);
+setDoc("title", "Draft 2");
+history.endTransaction();
+
+history.undo();
+console.log(doc.title, doc.tags.length, history.canRedo()); // Draft 1 0 true
+history.undo();
+console.log(doc.title, history.canUndo()); // draft false
+history.redo();
+console.log(doc.title); // Draft 1
+```
+
+```ts
+// any environment (Bun): collaborative undo with "ot" (a toy server that echoes ops in order)
+import { createStore, temporal, unwrap, type OtOpEvent, type TemporalStoreApi } from "sinway";
+
+type Doc = { title: string; body: string };
+const clients: TemporalStoreApi<Doc>["temporal"][] = [];
+const server = (event: OtOpEvent) => queueMicrotask(() => clients.forEach((c) => c.receiveRemote(event.op, event)));
+
+function client(id: string) {
+  const initial: Doc = { title: "t", body: "b" };
+  const [doc, setDoc, api] = createStore(initial, temporal({ mode: "ot", clientId: id, onOp: server }));
+  clients.push(api.temporal);
+  return { doc, setDoc, history: api.temporal };
+}
+const alice = client("alice");
+const bob = client("bob");
+
+alice.setDoc("title", "Title");
+await Promise.resolve();
+bob.setDoc("body", "Body");
+await Promise.resolve();
+alice.history.undo(); // reverts alice's title only, not bob's body
+await Promise.resolve();
+console.log(JSON.stringify(unwrap(alice.doc)), JSON.stringify(unwrap(bob.doc))); // {"title":"t","body":"Body"} {"title":"t","body":"Body"}
+console.log(alice.history.getPending().length, bob.history.canUndo()); // 0 true
+```
+
+## Pitfalls
+
+- **`"ot"`: arrays whose length changes are replaced as a whole** (`diffJson0`), so two clients adding items to the same list concurrently keep one list, not both additions. Model lists as objects keyed by id, or send your own fine-grained ops.
+- **`"ot"`: `OtOpEvent` has no document version**: your server needs one to transform late ops; count the ops each client has received and send it along.
+- **Middleware order**: `persist(...)` before `temporal()`, or loading the stored state becomes an undo step.
+- **Typing `createStore<Doc>(…)` explicitly loses `api.temporal`'s type**: type the initial value instead (`const initial: Doc = …`).
+- `getPast()`/`getFuture()` return the live arrays: copy before keeping.
+- Before 1.1.0: undo did not remove added keys (and remote key deletions were ignored), `undo()`/`redo()` un-paused a paused history, a `partialize` returning store objects recorded nothing, undoing an edit before its acknowledgment made the client and the server disagree, and `api.temporal` was untyped.
+
+## Related
+
+- llms.patch.txt — `diff`, `applyPatches` (`"patches"` mode)
+- llms.ot.txt — the json0 helpers (`"ot"` mode)
+- llms.middleware.txt — order of middlewares
+- llms.persist.txt — persistence
