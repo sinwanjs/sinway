@@ -13,6 +13,7 @@ import {
   type StoreMiddleware,
 } from "./store.ts";
 import { $RAW } from "./_internal.ts";
+import { reconcile } from "./modifiers.ts";
 
 /** Web Storage–compatible string adapter (localStorage, sessionStorage, memory). */
 export interface StateStorage {
@@ -289,7 +290,13 @@ export function persist<
         const writes = pendingWrites ?? [];
         pendingWrites = null;
         if (state !== undefined) {
-          callInner([options.merge!(state, getCurrent())]);
+          const current = getCurrent();
+          const merged = options.merge!(state, current);
+          callInner([
+            Array.isArray(current)
+              ? merged
+              : reconcile({ ...current, ...merged }),
+          ]);
           // Writes made during the load win over the stored values.
           for (const args of writes) callInner(args);
         }

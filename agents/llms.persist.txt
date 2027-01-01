@@ -21,7 +21,7 @@ Pass it to `createStore(initial, persist({ name: "cart" }))`. It adds `api.persi
 | `partialize` | whole state | `(state) => slice` to save. |
 | `version` | `0` | Saved with the state; a stored payload with another number goes through `migrate`. |
 | `migrate` | — | `(persisted, version) => state` (may be async). Without it a version mismatch logs an error and keeps the initial state. |
-| `merge` | `{ ...current, ...persisted }` | How the loaded slice combines with the current state. |
+| `merge` | `{ ...current, ...persisted }` | How the loaded slice combines with the current state. Each key of the result replaces the one in the store as a whole: nothing inside it is mixed with the initial value. Keys it leaves out stay. |
 | `onRehydrateStorage` | — | `(state) => (state?, error?) => void`: called before loading; its returned function after (with the error on failure). |
 | `skipHydration` | `false` | Do not load at creation; call `api.persist.rehydrate()` (after hydrating a server render, for example). |
 

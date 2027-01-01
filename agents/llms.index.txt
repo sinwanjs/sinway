@@ -24,7 +24,7 @@ Internal (not exported): the proxy machinery (llms._internal.txt), `isReconcileM
 
 ## How it works
 
-One ESM entry (`dist/index.js`) that keeps `sinwan/reactivity` and `ot-json0` as imports: stores use the app's Sinwan runtime (peer `sinwan >=2.0.0 <3.0.0`), so their signals work with Sinwan's effects, `computed` and JSX. There is no `sinwan/store` since Sinwan 2.0.
+One ESM entry (`dist/index.js`) that keeps `sinwan/reactivity` as an import; the json0 code, with its import of `ot-json0`, is a file beside it that bundlers leave out when nothing uses it (`sideEffects: false`): stores use the app's Sinwan runtime (peer `sinwan >=2.0.0 <3.0.0`), so their signals work with Sinwan's effects, `computed` and JSX. There is no `sinwan/store` since Sinwan 2.0.
 
 ## Examples
 

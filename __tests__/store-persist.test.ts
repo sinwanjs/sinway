@@ -536,3 +536,43 @@ describe("persistStore", () => {
     expect(state.count).toBe(0);
   });
 });
+
+describe("what was stored replaces what the store starts with", () => {
+  const initial = () => ({
+    cart: [{ id: 1, amount: 5, note: "first" as string | undefined }],
+    settings: { theme: "light", size: 1 } as Record<string, unknown>,
+    query: "",
+  });
+  const stored = (state: object) =>
+    createJSONStorage<object>(() =>
+      createMemoryStorage({ shop: JSON.stringify({ state, version: 0 }) }),
+    );
+
+  it("keeps a field that was removed from an item, or from an object, removed", () => {
+    const [store] = persistStore<ReturnType<typeof initial>, object>(initial(), {
+      name: "shop",
+      storage: stored({ cart: [{ id: 1, amount: 2 }], settings: { size: 3 } }),
+    });
+    expect(JSON.stringify(store)).toBe(
+      '{"cart":[{"id":1,"amount":2}],"settings":{"size":3},"query":""}',
+    );
+  });
+
+  it("keeps the other keys when `merge` gives only a part", () => {
+    const [store] = persistStore<ReturnType<typeof initial>, object>(initial(), {
+      name: "shop",
+      storage: stored({ query: "rye" }),
+      merge: (persisted) => persisted as ReturnType<typeof initial>,
+    });
+    expect(store.query).toBe("rye");
+    expect(store.cart.length).toBe(1);
+  });
+
+  it("loads a store that is a list", () => {
+    const [store] = persistStore<number[], object>([1, 2], {
+      name: "shop",
+      storage: stored([3, 4]),
+    });
+    expect([...store]).toEqual([3, 4]);
+  });
+});

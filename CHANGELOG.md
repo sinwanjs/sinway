@@ -2,6 +2,13 @@
 
 All notable changes to **sinway** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/) and sinway adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] — Kept State Replaces, Smaller Bundles
+
+### Fixed
+
+- **`persist` merged a stored state deeply**, although `merge` is documented as `{ ...current, ...persisted }`: an optional field that was removed from a stored item or object came back from the initial state after a reload. What `merge` returns is now taken as it is, key by key; keys that it leaves out keep their current value.
+- **Every bundle contained `ot-json0`** (about 10 KB minified), also without `temporal({ mode: "ot" })` or the json0 helpers. The package is marked `sideEffects: false`, and the json0 code is a file of its own that a bundler leaves out. Imports stay the same.
+
 ## [1.1.0] — Stable Proxies, Write-Time Updates, Typed Middlewares, Agent Docs
 
 ### Added

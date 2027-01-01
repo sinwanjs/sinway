@@ -30,7 +30,11 @@ async function writeAgentPointers(): Promise<void> {
 }
 
 async function assertPeerExternal(): Promise<void> {
-  const js = await Bun.file(`${DIST}/index.js`).text();
+  const index = await Bun.file(`${DIST}/index.js`).text();
+  const files = await Array.fromAsync(new Bun.Glob("*.js").scan(DIST));
+  const js = (
+    await Promise.all(files.map((file) => Bun.file(`${DIST}/${file}`).text()))
+  ).join("\n");
   if (js.includes("pendingEffects") || js.includes("/_chunks/")) {
     throw new Error(
       "sinway dist inlined the Sinwan runtime; signals will not share with the app",
@@ -42,12 +46,18 @@ async function assertPeerExternal(): Promise<void> {
   if (!js.includes("ot-json0")) {
     throw new Error("sinway dist is missing ot-json0 external import");
   }
+  if (index.includes('from "ot-json0"')) {
+    throw new Error(
+      "sinway dist imports ot-json0 in index.js; an app without OT would load it",
+    );
+  }
 }
 
 async function buildBundle(): Promise<void> {
   console.log("Bundling with Bun.build");
   const result = await Bun.build({
-    entrypoints: [`${ROOT}/src/index.ts`],
+    entrypoints: [`${ROOT}/src/index.ts`, `${ROOT}/src/ot.ts`],
+    splitting: true,
     outdir: DIST,
     root: `${ROOT}/src`,
     target: "browser",
